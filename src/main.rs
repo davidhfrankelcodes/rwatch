@@ -7,6 +7,8 @@ use crossterm::{
     cursor::{MoveTo, Hide, Show},
     event::read,
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     io::{stdout, Read, Write, IsTerminal},
     path::Path,
@@ -19,7 +21,6 @@ use difference::Changeset;
 use chrono::Local;
 use regex::Regex;
 use unicode_width::UnicodeWidthChar;
-use shell_words;
 
 fn main() -> Result<()> {
     let matches = Command::new("rwatch")
@@ -166,12 +167,16 @@ fn main() -> Result<()> {
                 #[cfg(windows)]
                 let c = if powershell_flag {
                     let mut c = ProcCommand::new("powershell.exe");
-                    c.args(&["-Command", &cmd_str]);
+                    c.args(["-Command", &cmd_str]);
                     c
                 } else {
-                    // /S makes cmd.exe correctly strip both outer quotes from the argument.
+                    // Pass the command line to cmd.exe verbatim. Rust's normal
+                    // argument quoting escapes embedded quotes as \", which
+                    // cmd.exe doesn't understand (breaking e.g. findstr "a b"),
+                    // so wrap it in one pair of quotes ourselves: /S makes cmd
+                    // strip exactly that outer pair and run the rest as-is.
                     let mut c = ProcCommand::new("cmd");
-                    c.args(&["/S", "/C", &cmd_str]);
+                    c.args(["/S", "/C"]).raw_arg(format!("\"{}\"", cmd_str));
                     c
                 };
                 #[cfg(not(windows))]
@@ -267,7 +272,7 @@ fn main() -> Result<()> {
                     if equal_count >= cycles { break; }
                 } else { equal_count = 0; }
             }
-            if chgexit && prev.as_deref().map_or(false, |p| p != stdout_str) { break; }
+            if chgexit && prev.as_deref().is_some_and(|p| p != stdout_str) { break; }
             if errexit && !status.success() {
                 println!("\nCommand error, press any key to exit...");
                 stdout().flush()?;
@@ -392,7 +397,7 @@ fn fit_to_screen(frame: &str, cols: usize, rows: usize) -> Vec<(String, usize)> 
     for line in frame.lines() {
         if used >= rows { break; }
         let w = visible_width(line);
-        let h = if w == 0 { 1 } else { (w + cols - 1) / cols };
+        let h = if w == 0 { 1 } else { w.div_ceil(cols) };
         let left = rows - used;
         if h <= left {
             out.push((line.to_string(), h));

@@ -106,15 +106,13 @@ fn strip_terminal_codes(s: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             // Consume the rest of the escape sequence
-            match chars.peek() {
-                Some(&'[') => {
-                    chars.next(); // consume '['
-                    // consume parameter/intermediate bytes up to the final byte
-                    for c2 in chars.by_ref() {
-                        if c2.is_ascii_alphabetic() { break; }
-                    }
+            // (any other escape: just drop the ESC)
+            if chars.peek() == Some(&'[') {
+                chars.next(); // consume '['
+                // consume parameter/intermediate bytes up to the final byte
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() { break; }
                 }
-                _ => {} // other escape — just drop the ESC
             }
         } else {
             out.push(c);
@@ -155,7 +153,7 @@ fn exec_echo_cmd(text: &str) -> Vec<String> {
 fn has_diff_line(output: &str, prefix: char, text: &str) -> bool {
     output.lines().any(|l| {
         l.strip_prefix(prefix)
-            .map_or(false, |rest| rest.trim() == text)
+            .is_some_and(|rest| rest.trim() == text)
     })
 }
 
@@ -492,7 +490,7 @@ fn test_title_shows_command() {
     let clean = strip_terminal_codes(&out);
     let title_line = clean.lines().find(|l| l.contains("Every "));
     assert!(
-        title_line.map_or(false, |l| l.contains(sentinel)),
+        title_line.is_some_and(|l| l.contains(sentinel)),
         "title line should include the watched command; got: {:?}",
         clean.lines().find(|l| l.contains("Every "))
     );
@@ -695,6 +693,23 @@ fn test_stdout_stderr_interleaved_in_order() {
         pos("order_one") < pos("order_two") && pos("order_two") < pos("order_three"),
         "stdout/stderr lines out of order: {}", clean
     );
+}
+
+/// Double quotes inside the command must reach the shell unchanged.
+/// Regression (Windows): Rust's default argument quoting turned `"` into `\"`,
+/// which cmd.exe doesn't understand, so quoted paths and arguments broke.
+#[test]
+fn test_command_with_double_quotes() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "echo \"dq_one dq_two\""];
+    let (ok, out, err) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(ok, "stderr: {}", err);
+    assert!(!clean.contains('\\'), "quotes should not be backslash-escaped; got: {}", clean);
+    // cmd.exe's echo prints the quotes; sh's echo removes them.
+    #[cfg(windows)]
+    assert!(clean.contains("\"dq_one dq_two\""), "got: {}", clean);
+    #[cfg(not(windows))]
+    assert!(clean.contains("dq_one dq_two"), "got: {}", clean);
 }
 
 /// A command that produces no output at all should not crash rwatch.
