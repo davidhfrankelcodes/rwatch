@@ -5,9 +5,77 @@
 //!   macOS    — sh shell (default)
 //!   Linux    — sh shell (default)
 
-use std::{process::Command, time::{Duration, Instant}, env};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
 
 // ── test helpers ─────────────────────────────────────────────────────────────
+
+/// Runs rwatch, killing it if it has not exited within `limit`.
+/// Returns None if it had to be killed (i.e. it was still running).
+fn run_rwatch_timeout(args: &[&str], limit: Duration) -> Option<Output> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rwatch"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rwatch");
+    let start = Instant::now();
+    loop {
+        if child.try_wait().expect("try_wait failed").is_some() {
+            return Some(child.wait_with_output().expect("wait_with_output failed"));
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A fresh temp-file path, unique per test and process, used to count how many
+/// times rwatch ran the watched command (each run appends one line).
+fn counter_file(tag: &str) -> PathBuf {
+    let p = env::temp_dir().join(format!("rwatch_test_{}_{}", tag, std::process::id()));
+    let _ = fs::remove_file(&p);
+    p
+}
+
+/// Number of times the watched command ran, according to a counter file.
+fn run_count(p: &Path) -> usize {
+    fs::read_to_string(p).map(|s| s.lines().count()).unwrap_or(0)
+}
+
+/// Shell command that appends a line to `p` and prints nothing.
+#[cfg(not(windows))]
+fn append_cmd(p: &Path) -> String { format!("echo x >> '{}'", p.display()) }
+#[cfg(windows)]
+fn append_cmd(p: &Path) -> String { format!("echo x>> \"{}\"", p.display()) }
+
+/// Shell command that appends a line to `p` and prints the whole file, so its
+/// output is different on every run.
+#[cfg(not(windows))]
+fn append_and_show_cmd(p: &Path) -> String {
+    format!("echo x >> '{0}'; cat '{0}'", p.display())
+}
+#[cfg(windows)]
+fn append_and_show_cmd(p: &Path) -> String {
+    format!("echo x>> \"{0}\" & type \"{0}\"", p.display())
+}
+
+/// The first frame of non-TTY output: from the first "Every " title line up to
+/// (not including) the next one. Requires the title to be on (no -t).
+fn first_frame(out: &str) -> &str {
+    let rest = out.find("Every ").map_or(out, |i| &out[i..]);
+    match rest.get(1..).and_then(|r| r.find("Every ")) {
+        Some(j) => &rest[..j + 1],
+        None => rest,
+    }
+}
 
 fn run_rwatch(args: &[&str]) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_rwatch"))
@@ -116,7 +184,7 @@ fn test_strip_terminal_codes_unit() {
 
 #[test]
 fn rwatch_runs_and_exits() {
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("hello"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -126,7 +194,7 @@ fn rwatch_runs_and_exits() {
 
 #[test]
 fn test_basic_echo() {
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("hello"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -138,7 +206,7 @@ fn test_basic_echo() {
 
 #[test]
 fn test_diff_flag() {
-    let mut args: Vec<String> = vec!["-d".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-d".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("foo"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -150,7 +218,7 @@ fn test_diff_flag() {
 
 #[test]
 fn test_diff_permanent_basic() {
-    let mut args: Vec<String> = vec!["-d=permanent".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-d=permanent".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("bar"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -161,12 +229,12 @@ fn test_diff_permanent_basic() {
 
 /// Bug fix verification: permanent diff must compare against the FIRST run's output,
 /// not against the empty string that was erroneously used before the fix.
-/// On the first (and only) run with --chgexit, base == first output, so the diff
-/// should show Same (space prefix), not Added (+ prefix).
+/// On the first run base == first output, so the diff should show Same (space
+/// prefix), not Added (+ prefix). The second run is identical, so also Same.
 #[test]
 fn test_permanent_diff_first_run_is_base() {
     let text = "perm_diff_sentinel";
-    let mut args: Vec<String> = vec!["-d=permanent".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-d=permanent".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(text));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -189,20 +257,21 @@ fn test_permanent_diff_first_run_is_base() {
 #[test]
 fn test_regular_diff_first_run_is_added() {
     let text = "regular_diff_sentinel";
-    let mut args: Vec<String> = vec!["-d".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-d".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(text));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
     assert!(ok);
+    let frame = first_frame(&out);
     assert!(
-        has_diff_line(&out, '+', text),
+        has_diff_line(frame, '+', text),
         "regular diff: first run should be Added since prev is empty; lines: {:?}",
-        out.lines().collect::<Vec<_>>()
+        frame.lines().collect::<Vec<_>>()
     );
     assert!(
-        !has_diff_line(&out, ' ', text),
+        !has_diff_line(frame, ' ', text),
         "regular diff: first run should NOT be Same; lines: {:?}",
-        out.lines().collect::<Vec<_>>()
+        frame.lines().collect::<Vec<_>>()
     );
 }
 
@@ -210,7 +279,7 @@ fn test_regular_diff_first_run_is_added() {
 
 #[test]
 fn test_color_flag() {
-    let mut args: Vec<String> = vec!["-c".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-c".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("\x1b[31mred\x1b[0m"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -221,7 +290,7 @@ fn test_color_flag() {
 
 #[test]
 fn test_no_color_strips_ansi() {
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("\x1b[31mred\x1b[0m"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -250,14 +319,49 @@ fn test_no_color_strips_ansi() {
 
 // ── exit conditions ───────────────────────────────────────────────────────────
 
+/// -g exits as soon as the output differs from the previous run: the command's
+/// output grows every run, so rwatch should stop after exactly two runs.
 #[test]
-fn test_chgexit_flag() {
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
-    args.extend(echo_cmd("chgexit_val"));
+fn test_chgexit_exits_on_change() {
+    let f = counter_file("chgexit_change");
+    let cmd = append_and_show_cmd(&f);
+    let args: Vec<&str> = vec!["--chgexit", "-n", "0.1", "-t", "--", &cmd];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10))
+        .expect("rwatch -g should exit once the output changes");
+    let runs = run_count(&f);
+    let _ = fs::remove_file(&f);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(runs, 2, "-g should exit on the second run (first change), ran {} times", runs);
+}
+
+/// Regression: -g used to compare the first run against an empty string and
+/// exit immediately. With constant output it must keep running.
+#[test]
+fn test_chgexit_does_not_exit_on_first_run() {
+    let mut args: Vec<String> = vec!["--chgexit".into(), "-n".into(), "0.1".into(), "--".into()];
+    args.extend(echo_cmd("chgexit_constant"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let (ok, out, _) = run_rwatch(&args_ref);
-    assert!(ok);
-    assert!(out.contains("chgexit_val"), "output: {}", out);
+    let result = run_rwatch_timeout(&args_ref, Duration::from_millis(1000));
+    assert!(
+        result.is_none(),
+        "-g with unchanging output should keep running; it exited: {:?}",
+        result.map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+    );
+}
+
+/// Regression: -q used to count the first run as "unchanged" when the command
+/// printed nothing (empty == initial empty prev), exiting one run early.
+#[test]
+fn test_equexit_empty_output_first_run_not_counted() {
+    let f = counter_file("equexit_empty");
+    let cmd = append_cmd(&f);
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", &cmd];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10))
+        .expect("rwatch -q 1 should exit");
+    let runs = run_count(&f);
+    let _ = fs::remove_file(&f);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(runs, 2, "-q 1 should run twice (initial + 1 unchanged), ran {} times", runs);
 }
 
 #[test]
@@ -318,7 +422,7 @@ fn test_exit_code_42_propagated() {
 
 #[test]
 fn test_no_title_flag() {
-    let mut args: Vec<String> = vec!["-t".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-t".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("foo"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -326,10 +430,27 @@ fn test_no_title_flag() {
     assert!(!out.contains("Every "), "no-title should suppress header: {}", out);
 }
 
+/// By default long lines are wrapped by the terminal, never cut or ellipsized.
+/// (Regression: the default used to truncate with '…', which is watch -w behavior.)
+#[test]
+fn test_default_does_not_truncate_long_lines() {
+    let long = "b".repeat(300);
+    let mut args: Vec<String> = vec!["-t".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
+    args.extend(echo_cmd(&long));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (ok, out, _) = run_rwatch(&args_ref);
+    assert!(ok);
+    assert!(out.contains(&long), "default mode should not truncate long lines");
+    assert!(!out.contains('…'), "default mode should not add an ellipsis");
+}
+
+/// -w cuts lines at the screen width, but only on a TTY. Piped output (as in
+/// this test) has no screen width, so lines pass through intact.
+/// The cutting itself is unit-tested in src/main.rs (truncate_visible).
 #[test]
 fn test_no_wrap_flag() {
     let long = "a".repeat(200);
-    let mut args: Vec<String> = vec!["-w".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-w".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(&long));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -342,7 +463,7 @@ fn test_no_wrap_flag() {
 #[test]
 fn test_long_line_no_panic() {
     let long = "x".repeat(500);
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(&long));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, _, err) = run_rwatch(&args_ref);
@@ -351,7 +472,7 @@ fn test_long_line_no_panic() {
 
 #[test]
 fn test_title_shows_interval() {
-    let mut args: Vec<String> = vec!["-n".into(), "0.5".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-n".into(), "0.5".into(), "-q".into(), "1".into(), "--".into()];
     args.extend(echo_cmd("itest"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -363,7 +484,7 @@ fn test_title_shows_interval() {
 #[test]
 fn test_title_shows_command() {
     let sentinel = "title_cmd_sentinel_xyz";
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(sentinel));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -380,7 +501,7 @@ fn test_title_shows_command() {
 /// Title line must follow the watch format: "Every <N>s: <cmd>    <timestamp>"
 #[test]
 fn test_title_format() {
-    let args: Vec<&str> = vec!["-n", "1.5", "--chgexit", "--", "echo", "fmt_test"];
+    let args: Vec<&str> = vec!["-n", "1.5", "-q", "1", "--", "echo", "fmt_test"];
     let (ok, out, _) = run_rwatch(&args);
     assert!(ok);
     let clean = strip_terminal_codes(&out);
@@ -397,7 +518,7 @@ fn test_title_format() {
 
 #[test]
 fn test_watch_interval_env_var() {
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "--".into()];
     args.extend(echo_cmd("env_interval_val"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch_with_env(&args_ref, "WATCH_INTERVAL", "0.3");
@@ -409,7 +530,7 @@ fn test_watch_interval_env_var() {
 /// --interval on the command line should take precedence over WATCH_INTERVAL.
 #[test]
 fn test_cli_interval_overrides_env_var() {
-    let mut args: Vec<String> = vec!["-n".into(), "0.7".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-n".into(), "0.7".into(), "-q".into(), "1".into(), "--".into()];
     args.extend(echo_cmd("override_test"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch_with_env(&args_ref, "WATCH_INTERVAL", "9.9");
@@ -422,7 +543,7 @@ fn test_cli_interval_overrides_env_var() {
 
 #[test]
 fn test_exec_flag() {
-    let mut args: Vec<String> = vec!["-x".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-x".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(exec_echo_cmd("exec_output"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -434,7 +555,7 @@ fn test_exec_flag() {
 
 #[test]
 fn test_beep_flag_no_crash() {
-    let mut args: Vec<String> = vec!["-b".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-b".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("beep_test"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, _, _) = run_rwatch(&args_ref);
@@ -602,7 +723,7 @@ fn test_working_directory_inherited() {
 #[cfg(windows)]
 #[test]
 fn test_powershell_flag() {
-    let args: Vec<&str> = vec!["--powershell", "--chgexit", "--", "Write-Output pshell_works"];
+    let args: Vec<&str> = vec!["--powershell", "-q", "1", "-n", "0.1", "--", "Write-Output pshell_works"];
     let (ok, out, err) = run_rwatch(&args);
     assert!(ok, "rwatch --powershell did not exit successfully: {}", err);
     assert!(out.to_lowercase().contains("pshell_works"), "output: {}", out);
@@ -626,7 +747,7 @@ fn test_powershell_overrides_cmd() {
     // Write-Output is PowerShell-only; cmd.exe would not produce this output.
     let args: Vec<&str> = vec![
         "--powershell",
-        "--chgexit",
+        "-q", "1", "-n", "0.1",
         "--",
         "Write-Output ps_only_marker",
     ];
@@ -794,7 +915,7 @@ fn test_no_command_exits_nonzero() {
 /// Interval of 0 is clamped to 0.1 s by the code; rwatch must not hang or panic.
 #[test]
 fn test_interval_zero_clamps_to_minimum() {
-    let mut args: Vec<String> = vec!["-n".into(), "0".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-n".into(), "0".into(), "-q".into(), "1".into(), "--".into()];
     args.extend(echo_cmd("zero_interval_test"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, err) = run_rwatch(&args_ref);
@@ -805,7 +926,7 @@ fn test_interval_zero_clamps_to_minimum() {
 /// Without -n the default interval is 2 s; the title should show "2.0s".
 #[test]
 fn test_title_shows_default_two_second_interval() {
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "--".into()];
     args.extend(echo_cmd("default_interval_sentinel"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -820,7 +941,7 @@ fn test_title_shows_default_two_second_interval() {
 /// WATCH_INTERVAL set to a non-numeric value silently falls back to 2.0 s.
 #[test]
 fn test_watch_interval_env_invalid_falls_back_to_default() {
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "--".into()];
     args.extend(echo_cmd("env_invalid_sentinel"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch_with_env(&args_ref, "WATCH_INTERVAL", "not_a_number");
@@ -886,20 +1007,23 @@ fn test_permanent_diff_stable_across_two_runs() {
     );
 }
 
-/// -d combined with --chgexit: the first run (vs empty prev) shows Added (+).
+/// -d combined with --chgexit: rwatch exits on the first change, and the frame
+/// showing that change (with the diff markers) is printed before it exits.
 #[test]
-fn test_diff_with_chgexit_shows_added() {
-    let text = "diff_chgexit_text";
-    let mut args: Vec<String> = vec!["-d".into(), "--chgexit".into(), "--".into()];
-    args.extend(echo_cmd(text));
-    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let (ok, out, _) = run_rwatch(&args_ref);
-    assert!(ok);
-    assert!(
-        has_diff_line(&out, '+', text),
-        "diff+chgexit: first run should show '+'; lines: {:?}",
-        out.lines().collect::<Vec<_>>()
-    );
+fn test_diff_with_chgexit_shows_change() {
+    let f = counter_file("diff_chgexit");
+    let cmd = append_and_show_cmd(&f);
+    let args: Vec<&str> = vec!["-d", "--chgexit", "-n", "0.1", "-t", "--", &cmd];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10))
+        .expect("rwatch -d -g should exit once the output changes");
+    let runs = run_count(&f);
+    let _ = fs::remove_file(&f);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert_eq!(runs, 2, "should exit after the second run, ran {} times", runs);
+    // Second run vs first: one line kept (" x"), one line added ("+x").
+    assert!(has_diff_line(&stdout, ' ', "x"), "lines: {:?}", stdout.lines().collect::<Vec<_>>());
+    assert!(has_diff_line(&stdout, '+', "x"), "lines: {:?}", stdout.lines().collect::<Vec<_>>());
 }
 
 /// diff mode with a command that produces no stdout output should not crash.
@@ -940,12 +1064,12 @@ fn test_equexit_1_runs_twice() {
 fn test_exec_multiple_args_passed_through() {
     #[cfg(not(windows))]
     let args: Vec<&str> = vec![
-        "--exec", "--chgexit", "--",
+        "--exec", "-q", "1", "-n", "0.1", "--",
         "/bin/echo", "exec_arg_a", "exec_arg_b",
     ];
     #[cfg(windows)]
     let args: Vec<&str> = vec![
-        "--exec", "--chgexit", "--",
+        "--exec", "-q", "1", "-n", "0.1", "--",
         "cmd.exe", "/C", "echo", "exec_arg_a", "exec_arg_b",
     ];
     let (ok, out, err) = run_rwatch(&args);
@@ -962,7 +1086,7 @@ fn test_exec_multiple_args_passed_through() {
 #[test]
 fn test_unicode_long_line_no_crash() {
     let long_unicode = "é".repeat(300); // each 'é' is 2 bytes in UTF-8
-    let mut args: Vec<String> = vec!["--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(&long_unicode));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, _, err) = run_rwatch(&args_ref);
@@ -973,7 +1097,7 @@ fn test_unicode_long_line_no_crash() {
 #[test]
 fn test_combined_no_title_no_wrap() {
     let long = "combined_flag_test ".repeat(20);
-    let mut args: Vec<String> = vec!["-t".into(), "-w".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-t".into(), "-w".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(long.trim()));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, err) = run_rwatch(&args_ref);
@@ -1048,7 +1172,7 @@ fn test_beep_on_failure_emits_bel() {
 /// --beep with a successful command must NOT emit BEL.
 #[test]
 fn test_beep_not_emitted_on_success() {
-    let mut args: Vec<String> = vec!["-b".into(), "--chgexit".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-b".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("no_beep_success"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -1116,7 +1240,7 @@ fn test_powershell_multiline_output() {
 #[test]
 fn test_powershell_no_title() {
     let args: Vec<&str> = vec![
-        "--powershell", "-t", "--chgexit", "--",
+        "--powershell", "-t", "-q", "1", "-n", "0.1", "--",
         "Write-Output 'ps_notitle_ok'",
     ];
     let (ok, out, err) = run_rwatch(&args);
@@ -1130,7 +1254,7 @@ fn test_powershell_no_title() {
 #[test]
 fn test_powershell_diff_flag() {
     let args: Vec<&str> = vec![
-        "--powershell", "-d", "--chgexit", "--",
+        "--powershell", "-d", "-q", "1", "-n", "0.1", "--",
         "Write-Output 'ps_diff_val'",
     ];
     let (ok, out, err) = run_rwatch(&args);
@@ -1147,7 +1271,7 @@ fn test_powershell_diff_flag() {
 #[test]
 fn test_windows_exec_flag_with_cmd_binary() {
     let args: Vec<&str> = vec![
-        "--exec", "--chgexit", "--",
+        "--exec", "-q", "1", "-n", "0.1", "--",
         "cmd.exe", "/C", "echo", "win_exec_direct_ok",
     ];
     let (ok, out, err) = run_rwatch(&args);
@@ -1162,7 +1286,7 @@ fn test_windows_exec_flag_with_cmd_binary() {
 #[cfg(not(windows))]
 #[test]
 fn test_unix_exec_flag_no_shell_expansion() {
-    let args: Vec<&str> = vec!["--exec", "--chgexit", "--", "/bin/echo", "$HOME"];
+    let args: Vec<&str> = vec!["--exec", "-q", "1", "-n", "0.1", "--", "/bin/echo", "$HOME"];
     let (ok, out, err) = run_rwatch(&args);
     let clean = strip_terminal_codes(&out);
     assert!(ok, "--exec no-shell-expansion test failed; stderr: {}", err);
