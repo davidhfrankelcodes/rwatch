@@ -2,6 +2,7 @@
 name = "rwatch"
 version = "0.1.4"
 edition = "2021"
+rust-version = "1.87"
 authors = ["David H. Frankel"]
 description = "A modern, cross-platform Rust alternative to 'watch', with color, diff, and more. Periodically runs a command and displays its output fullscreen, with diff, color, beep, and more."
 license = "MIT"
