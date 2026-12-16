@@ -106,15 +106,13 @@ fn strip_terminal_codes(s: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             // Consume the rest of the escape sequence
-            match chars.peek() {
-                Some(&'[') => {
-                    chars.next(); // consume '['
-                    // consume parameter/intermediate bytes up to the final byte
-                    for c2 in chars.by_ref() {
-                        if c2.is_ascii_alphabetic() { break; }
-                    }
+            // (any other escape: just drop the ESC)
+            if chars.peek() == Some(&'[') {
+                chars.next(); // consume '['
+                // consume parameter/intermediate bytes up to the final byte
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() { break; }
                 }
-                _ => {} // other escape — just drop the ESC
             }
         } else {
             out.push(c);
@@ -155,7 +153,7 @@ fn exec_echo_cmd(text: &str) -> Vec<String> {
 fn has_diff_line(output: &str, prefix: char, text: &str) -> bool {
     output.lines().any(|l| {
         l.strip_prefix(prefix)
-            .map_or(false, |rest| rest.trim() == text)
+            .is_some_and(|rest| rest.trim() == text)
     })
 }
 
@@ -492,7 +490,7 @@ fn test_title_shows_command() {
     let clean = strip_terminal_codes(&out);
     let title_line = clean.lines().find(|l| l.contains("Every "));
     assert!(
-        title_line.map_or(false, |l| l.contains(sentinel)),
+        title_line.is_some_and(|l| l.contains(sentinel)),
         "title line should include the watched command; got: {:?}",
         clean.lines().find(|l| l.contains("Every "))
     );

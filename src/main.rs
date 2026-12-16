@@ -19,7 +19,6 @@ use difference::Changeset;
 use chrono::Local;
 use regex::Regex;
 use unicode_width::UnicodeWidthChar;
-use shell_words;
 
 fn main() -> Result<()> {
     let matches = Command::new("rwatch")
@@ -267,7 +266,7 @@ fn main() -> Result<()> {
                     if equal_count >= cycles { break; }
                 } else { equal_count = 0; }
             }
-            if chgexit && prev.as_deref().map_or(false, |p| p != stdout_str) { break; }
+            if chgexit && prev.as_deref().is_some_and(|p| p != stdout_str) { break; }
             if errexit && !status.success() {
                 println!("\nCommand error, press any key to exit...");
                 stdout().flush()?;
@@ -392,7 +391,7 @@ fn fit_to_screen(frame: &str, cols: usize, rows: usize) -> Vec<(String, usize)> 
     for line in frame.lines() {
         if used >= rows { break; }
         let w = visible_width(line);
-        let h = if w == 0 { 1 } else { (w + cols - 1) / cols };
+        let h = if w == 0 { 1 } else { w.div_ceil(cols) };
         let left = rows - used;
         if h <= left {
             out.push((line.to_string(), h));
