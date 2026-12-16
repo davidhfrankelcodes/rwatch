@@ -24,10 +24,10 @@ rwatch [OPTIONS] -- command [args...]
 - `-c, --color`: Show ANSI color sequences
 - `-b, --beep`: Beep if command exits non-zero
 - `-e, --errexit`: Freeze on error and exit after key press
-- `-g, --chgexit`: Exit when output changes
+- `-g, --chgexit`: Exit when output changes from the previous run
 - `-q, --equexit <cycles>`: Exit when output does not change for N cycles
 - `-t, --no-title`: Hide header
-- `-w, --no-wrap`: Disable line wrapping
+- `-w, --no-wrap`: Disable line wrapping (long lines are cut at the screen width)
 - `-x, --exec`: Pass command directly (no shell)
 
 ### Examples
