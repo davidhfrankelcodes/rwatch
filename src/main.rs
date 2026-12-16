@@ -8,9 +8,10 @@ use crossterm::{
     event::read,
 };
 use std::{
-    io::{stdout, Write, IsTerminal},
+    io::{stdout, Read, Write, IsTerminal},
+    path::Path,
     time::{Duration, Instant},
-    process::Command as ProcCommand,
+    process::{Command as ProcCommand, ExitStatus, Stdio},
     env,
     sync::mpsc,
 };
@@ -145,41 +146,53 @@ fn main() -> Result<()> {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
 
-            let output = if exec_flag {
-                let ps = shell_words::split(&cmd_str)?;
-                ProcCommand::new(&ps[0]).args(&ps[1..]).current_dir(&cwd).output()
+            let cmd = if exec_flag {
+                // Pass the arguments straight through, so ones containing spaces
+                // survive. A single argument (e.g. -x -- "ls -l") is still split
+                // into words, as before.
+                let split;
+                let argv: Vec<&str> = if cmd_vec.len() == 1 {
+                    split = shell_words::split(cmd_vec[0])?;
+                    split.iter().map(|s| s.as_str()).collect()
+                } else {
+                    cmd_vec.clone()
+                };
+                let (prog, args) = argv.split_first()
+                    .ok_or_else(|| anyhow::anyhow!("--exec: empty command"))?;
+                let mut c = ProcCommand::new(prog);
+                c.args(args);
+                c
             } else {
                 #[cfg(windows)]
-                let output = if powershell_flag {
-                    ProcCommand::new("powershell.exe")
-                        .args(&["-Command", &cmd_str])
-                        .current_dir(&cwd)
-                        .output()
+                let c = if powershell_flag {
+                    let mut c = ProcCommand::new("powershell.exe");
+                    c.args(&["-Command", &cmd_str]);
+                    c
                 } else {
                     // /S makes cmd.exe correctly strip both outer quotes from the argument.
-                    ProcCommand::new("cmd")
-                        .args(&["/S", "/C", &cmd_str])
-                        .current_dir(&cwd)
-                        .output()
+                    let mut c = ProcCommand::new("cmd");
+                    c.args(&["/S", "/C", &cmd_str]);
+                    c
                 };
                 #[cfg(not(windows))]
-                let output = ProcCommand::new("sh")
-                    .arg("-c")
-                    .arg(&cmd_str)
-                    .current_dir(&cwd)
-                    .output();
-                output
+                let c = {
+                    let mut c = ProcCommand::new("sh");
+                    c.arg("-c").arg(&cmd_str);
+                    c
+                };
+                c
             };
 
-            let output = output.map_err(|e| anyhow::anyhow!("Execution failed: {}", e))?;
-            let status_code = output.status.code().unwrap_or(1);
+            let (status, raw_output) = run_combined(cmd, &cwd)
+                .map_err(|e| anyhow::anyhow!("Execution failed: {}", e))?;
+            let status_code = status.code().unwrap_or(1);
             last_status = status_code;
 
-            if beep && !output.status.success() {
+            if beep && !status.success() {
                 print!("\x07"); stdout().flush()?;
             }
 
-            let mut stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+            let mut stdout_str = String::from_utf8_lossy(&raw_output).to_string();
             if !color {
                 stdout_str = ansi_regex.replace_all(&stdout_str, "").to_string();
             }
@@ -255,7 +268,7 @@ fn main() -> Result<()> {
                 } else { equal_count = 0; }
             }
             if chgexit && prev.as_deref().map_or(false, |p| p != stdout_str) { break; }
-            if errexit && !output.status.success() {
+            if errexit && !status.success() {
                 println!("\nCommand error, press any key to exit...");
                 stdout().flush()?;
                 read()?;
@@ -288,6 +301,26 @@ fn main() -> Result<()> {
         std::process::exit(last_status);
     }
     Ok(())
+}
+
+/// Runs `cmd` in `cwd` with its stdout and stderr sent to the same pipe, so
+/// error messages show up interleaved with normal output in the order they were
+/// written, like watch. Stdin is closed so the command can't block on input.
+fn run_combined(mut cmd: ProcCommand, cwd: &Path) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    let (mut reader, writer) = std::io::pipe()?;
+    let writer_err = writer.try_clone()?;
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(writer_err);
+    let mut child = cmd.spawn()?;
+    // `cmd` still holds the write ends; drop them so reading stops at EOF
+    // once the child (and anything it started) closes its copies.
+    drop(cmd);
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf)?;
+    let status = child.wait()?;
+    Ok((status, buf))
 }
 
 /// Splits a line into pieces: ANSI CSI escape sequences (which take no screen

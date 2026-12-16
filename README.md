@@ -3,7 +3,7 @@
 A modern, cross-platform Rust alternative to `watch`, with color, diff, and more.
 
 ## Features
-- Periodically runs a command and displays its output fullscreen
+- Periodically runs a command and displays its output fullscreen (stdout and stderr together, like `watch`)
 - Highlights differences between runs (with `-d`/`--differences`)
 - Optionally keeps all changes since first run (`-d=permanent`)
 - Supports ANSI color output (`-c`/`--color`)
@@ -28,7 +28,7 @@ rwatch [OPTIONS] -- command [args...]
 - `-q, --equexit <cycles>`: Exit when output does not change for N cycles
 - `-t, --no-title`: Hide header
 - `-w, --no-wrap`: Disable line wrapping (long lines are cut at the screen width)
-- `-x, --exec`: Pass command directly (no shell)
+- `-x, --exec`: Run the command directly instead of through a shell (each argument is passed as-is)
 
 ### Examples
 

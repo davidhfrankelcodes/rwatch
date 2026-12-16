@@ -666,29 +666,42 @@ fn test_multiline_output() {
     assert!(clean.contains("line_three"), "line 3 missing: {}", clean);
 }
 
-/// Subprocess stderr must NOT appear in rwatch's output.
-/// rwatch only captures subprocess stdout (matching watch's behaviour).
+/// Subprocess stderr is shown along with stdout, like watch (e.g. compiler
+/// errors from `make`). -t keeps the sentinel out of the title line.
 #[test]
-fn test_stderr_not_captured_in_output() {
-    // Redirect stdout to stderr; nothing goes to stdout.
+fn test_stderr_shown_in_output() {
     // This syntax works in both cmd.exe and POSIX sh.
-    // -t suppresses the title so the command string ("stderr_sentinel") doesn't appear there.
     let cmd = "echo stderr_sentinel 1>&2";
-    let args: Vec<&str> = vec!["-q", "1", "-t", "--", cmd];
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", cmd];
     let (ok, out, _) = run_rwatch(&args);
     let clean = strip_terminal_codes(&out);
     assert!(ok, "stderr-redirect command should exit 0");
     assert!(
-        !clean.contains("stderr_sentinel"),
-        "subprocess stderr must not appear in rwatch stdout; got: {}", clean
+        clean.contains("stderr_sentinel"),
+        "subprocess stderr should appear in rwatch's output; got: {}", clean
     );
 }
 
-/// A command that produces no stdout output should not crash rwatch.
+/// stdout and stderr share one pipe, so lines appear in the order written.
+#[test]
+fn test_stdout_stderr_interleaved_in_order() {
+    let cmd = "echo order_one && echo order_two 1>&2 && echo order_three";
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", cmd];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    let clean = strip_terminal_codes(&out);
+    let pos = |s: &str| clean.find(s).unwrap_or_else(|| panic!("{} missing: {}", s, clean));
+    assert!(
+        pos("order_one") < pos("order_two") && pos("order_two") < pos("order_three"),
+        "stdout/stderr lines out of order: {}", clean
+    );
+}
+
+/// A command that produces no output at all should not crash rwatch.
 #[test]
 fn test_empty_stdout_no_crash() {
-    // Both cmd.exe and sh: redirect stdout to stderr → rwatch sees empty stdout
-    let cmd = "echo empty_check 1>&2";
+    // `exit 0` prints nothing in both cmd.exe and sh.
+    let cmd = "exit 0";
     let args: Vec<&str> = vec!["-q", "1", "--", cmd];
     let (ok, _, err) = run_rwatch(&args);
     assert!(ok, "empty-stdout command should exit 0; stderr: {}", err);
@@ -1029,8 +1042,8 @@ fn test_diff_with_chgexit_shows_change() {
 /// diff mode with a command that produces no stdout output should not crash.
 #[test]
 fn test_diff_with_empty_output_no_crash() {
-    // Redirect stdout to stderr; rwatch sees empty stdout.
-    let cmd = "echo empty_diff_check 1>&2";
+    // `exit 0` prints nothing in both cmd.exe and sh.
+    let cmd = "exit 0";
     let args: Vec<&str> = vec!["-d", "-q", "1", "-t", "--", cmd];
     let (ok, _, err) = run_rwatch(&args);
     assert!(ok, "diff mode with empty output should not crash; stderr: {}", err);
@@ -1338,17 +1351,166 @@ fn test_unix_command_not_found_exits_nonzero() {
     assert!(!ok, "unknown command should cause rwatch to exit non-zero");
 }
 
-/// Subprocess stderr on Unix must not bleed into rwatch's captured stdout.
-/// Complements the cross-platform test but uses Unix-native redirection.
+/// The shell's own error message for an unknown command (written to stderr)
+/// must be visible, so the user can see why the command failed.
 #[cfg(not(windows))]
 #[test]
-fn test_unix_stderr_isolated_from_stdout() {
-    let args: Vec<&str> = vec!["-q", "1", "-t", "--", "echo unix_stderr_only >&2"];
+fn test_unix_command_not_found_message_shown() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "no_such_cmd_rwatch_xyz"];
     let (ok, out, _) = run_rwatch(&args);
     let clean = strip_terminal_codes(&out);
-    assert!(ok, "stderr-only command should exit 0");
+    assert!(!ok, "unknown command should exit non-zero");
     assert!(
-        !clean.contains("unix_stderr_only"),
-        "subprocess stderr should not appear in rwatch stdout; got: {}", clean
+        clean.contains("no_such_cmd_rwatch_xyz") && clean.to_lowercase().contains("not found"),
+        "shell's 'not found' error should be shown; got: {}", clean
     );
+}
+
+/// --exec passes each argument through intact: one containing spaces must reach
+/// the program as a single argument (regression: args were joined and re-split).
+#[cfg(not(windows))]
+#[test]
+fn test_unix_exec_preserves_args_with_spaces() {
+    let args: Vec<&str> = vec![
+        "-x", "-q", "1", "-n", "0.1", "-t", "--",
+        "/usr/bin/printf", "[%s]\\n", "a b", "c",
+    ];
+    let (ok, out, err) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(ok, "stderr: {}", err);
+    assert!(clean.contains("[a b]"), "'a b' should arrive as one argument; got: {}", clean);
+    assert!(clean.contains("[c]"), "got: {}", clean);
+}
+
+/// --exec with arguments that look like shell syntax passes them literally.
+#[cfg(not(windows))]
+#[test]
+fn test_unix_exec_quotes_passed_literally() {
+    let args: Vec<&str> = vec![
+        "-x", "-q", "1", "-n", "0.1", "-t", "--",
+        "/usr/bin/printf", "[%s]\\n", "it's \"quoted\"",
+    ];
+    let (ok, out, err) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(ok, "stderr: {}", err);
+    assert!(clean.contains("[it's \"quoted\"]"), "got: {}", clean);
+}
+
+/// Backward compatibility: a single --exec argument is still split into words.
+#[cfg(not(windows))]
+#[test]
+fn test_unix_exec_single_arg_is_split() {
+    let args: Vec<&str> = vec!["-x", "-q", "1", "-n", "0.1", "-t", "--", "/bin/echo single_split_ok"];
+    let (ok, out, err) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(ok, "stderr: {}", err);
+    assert!(clean.contains("single_split_ok"), "got: {}", clean);
+}
+
+// ── coverage gaps: argument errors, stderr interactions, large output ─────────
+
+/// A non-numeric -n is a usage error: rwatch must exit non-zero, not loop.
+#[test]
+fn test_invalid_interval_exits_nonzero() {
+    let args: Vec<&str> = vec!["-n", "not_a_number", "--", "echo", "x"];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10))
+        .expect("rwatch with an invalid -n should exit, not keep running");
+    assert!(!out.status.success(), "invalid -n should exit non-zero");
+}
+
+/// --exec with a program that doesn't exist reports the failure and exits non-zero.
+#[test]
+fn test_exec_missing_program_reports_error() {
+    let args: Vec<&str> = vec!["-x", "-q", "1", "-n", "0.1", "--", "no_such_program_rwatch_xyz", "arg"];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10))
+        .expect("rwatch -x with a missing program should exit");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "missing program should exit non-zero");
+    assert!(stderr.contains("Execution failed"), "error should be reported; stderr: {}", stderr);
+}
+
+/// A failing command's error message and its exit code are both reported.
+#[test]
+fn test_failure_shows_stderr_and_propagates_code() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "echo fail_msg_xyz 1>&2 && exit 3"];
+    let output = Command::new(env!("CARGO_BIN_EXE_rwatch")).args(&args).output().unwrap();
+    let clean = strip_terminal_codes(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(output.status.code(), Some(3), "exit code 3 should propagate");
+    assert!(clean.contains("fail_msg_xyz"), "stderr message should be shown; got: {}", clean);
+}
+
+/// With -d, stderr lines are part of the diffed output like any other line.
+#[test]
+fn test_diff_includes_stderr_lines() {
+    let args: Vec<&str> = vec!["-d", "-q", "1", "-n", "0.1", "--", "echo diff_err_line 1>&2"];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    let frame = first_frame(&out);
+    assert!(
+        has_diff_line(frame, '+', "diff_err_line"),
+        "first run should mark the stderr line as added; lines: {:?}",
+        frame.lines().collect::<Vec<_>>()
+    );
+}
+
+/// -g reacts to a change that only appears on stderr.
+#[test]
+fn test_chgexit_triggers_on_stderr_change() {
+    let f = counter_file("chgexit_stderr");
+    #[cfg(not(windows))]
+    let cmd = format!("echo x >> '{0}'; cat '{0}' >&2", f.display());
+    #[cfg(windows)]
+    let cmd = format!("echo x>> \"{0}\" & type \"{0}\" 1>&2", f.display());
+    let args: Vec<&str> = vec!["--chgexit", "-n", "0.1", "-t", "--", &cmd];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10))
+        .expect("-g should exit when stderr output changes");
+    let runs = run_count(&f);
+    let _ = fs::remove_file(&f);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(runs, 2, "-g should exit on the second run, ran {} times", runs);
+}
+
+/// --exec shows the program's stderr too, not just the shell path.
+#[cfg(not(windows))]
+#[test]
+fn test_unix_exec_stderr_shown() {
+    let args: Vec<&str> = vec!["-x", "-q", "1", "-n", "0.1", "-t", "--", "/bin/sh", "-c", "echo exec_err_xyz >&2"];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    assert!(strip_terminal_codes(&out).contains("exec_err_xyz"), "got: {}", out);
+}
+
+/// Without -c, color codes are stripped from stderr as well as stdout.
+#[cfg(not(windows))]
+#[test]
+fn test_unix_no_color_strips_ansi_from_stderr() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", r"printf '\033[31merr_red\033[0m\n' >&2"];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    assert!(out.contains("err_red"), "got: {:?}", out);
+    assert!(!out.contains("\x1b[31m"), "color code should be stripped; got: {:?}", out);
+}
+
+/// Output far bigger than a pipe buffer (64 KiB) must be read fully without
+/// deadlocking, now that stdout and stderr share one pipe.
+#[cfg(not(windows))]
+#[test]
+fn test_unix_large_output_no_deadlock() {
+    // Run on a thread so a deadlock fails the test instead of hanging it.
+    // (Command::output reads stdout while waiting, so 1+ MB can't fill the pipe.)
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let out = Command::new(env!("CARGO_BIN_EXE_rwatch"))
+            .args(["-q", "1", "-n", "0.1", "-t", "--", "seq 1 100000; seq 1 100000 >&2"])
+            .output();
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(Duration::from_secs(30))
+        .expect("large output should not deadlock")
+        .expect("failed to run rwatch");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // 2 runs x (stdout + stderr) = 4 complete sequences ending in 100000.
+    let ends = stdout.lines().filter(|l| *l == "100000").count();
+    assert_eq!(ends, 4, "expected all output from both streams on both runs");
 }
