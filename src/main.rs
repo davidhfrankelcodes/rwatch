@@ -17,6 +17,7 @@ use std::{
 use difference::Changeset;
 use chrono::Local;
 use regex::Regex;
+use unicode_width::UnicodeWidthChar;
 use shell_words;
 
 fn main() -> Result<()> {
@@ -196,7 +197,15 @@ fn main() -> Result<()> {
 
             let mut frame = String::new();
             if !no_title {
-                frame.push_str(&format!("Every {:.1}s: {}    {}\n\n", interval_secs, cmd_str, Local::now().format("%Y-%m-%d %H:%M:%S")));
+                let mut title = format!("Every {:.1}s: {}    {}", interval_secs, cmd_str, Local::now().format("%Y-%m-%d %H:%M:%S"));
+                // Keep the header to one row on narrow terminals, like watch.
+                if is_tty {
+                    if let Ok((cols, _)) = crossterm::terminal::size() {
+                        title = truncate_visible(&title, cols as usize);
+                    }
+                }
+                frame.push_str(&title);
+                frame.push_str("\n\n");
             }
 
             if perm_flag && base.is_none() {
@@ -218,15 +227,21 @@ fn main() -> Result<()> {
                 frame.push_str(&stdout_str);
             }
 
-            // Redraw in place: overwrite the previous frame from the top and only
-            // clear what's left over below it, instead of blanking the whole
-            // screen first. Clearing first (then redrawing) is what causes the
-            // visible flash on refresh.
+            // Redraw in place rather than blanking the whole screen first, which
+            // causes a visible flash. Everything is queued and flushed at once.
             if is_tty {
                 let mut out = stdout();
-                queue!(out, MoveTo(0, 0))?;
-                write!(out, "{}", frame)?;
-                queue!(out, Clear(ClearType::FromCursorDown))?;
+                match crossterm::terminal::size() {
+                    Ok((cols, rows)) if cols > 0 && rows > 0 => {
+                        draw_frame(&mut out, &frame, cols, rows)?;
+                    }
+                    _ => {
+                        // Size unknown: best effort, as before.
+                        queue!(out, MoveTo(0, 0))?;
+                        write!(out, "{}", frame)?;
+                        queue!(out, Clear(ClearType::FromCursorDown))?;
+                    }
+                }
                 out.flush()?;
             } else {
                 print!("{}", frame);
@@ -275,39 +290,115 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Cut `line` to at most `width` visible characters. ANSI CSI escape sequences
+/// Splits a line into pieces: ANSI CSI escape sequences (which take no screen
+/// space) and single characters. Yields `(piece, is_escape)`.
+fn pieces(line: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut rest = line;
+    std::iter::from_fn(move || {
+        let c = rest.chars().next()?;
+        let is_escape = rest.starts_with("\x1b[");
+        let len = if is_escape {
+            // ESC [ then parameter/intermediate bytes, then a final byte in '@'..='~'.
+            rest[2..]
+                .find(|ch: char| ('@'..='~').contains(&ch))
+                .map_or(rest.len(), |i| 2 + i + 1)
+        } else {
+            c.len_utf8()
+        };
+        let (piece, tail) = rest.split_at(len);
+        rest = tail;
+        Some((piece, is_escape))
+    })
+}
+
+/// Columns a character takes when it starts at column `col`: tabs advance to
+/// the next multiple of 8, wide characters (e.g. CJK) take 2, and control or
+/// zero-width characters take 0.
+fn char_width(c: char, col: usize) -> usize {
+    if c == '\t' { 8 - col % 8 } else { UnicodeWidthChar::width(c).unwrap_or(0) }
+}
+
+/// Number of screen columns `line` takes, ignoring ANSI escape sequences.
+fn visible_width(line: &str) -> usize {
+    pieces(line)
+        .filter(|(_, esc)| !esc)
+        .fold(0, |col, (p, _)| col + char_width(p.chars().next().unwrap(), col))
+}
+
+/// Cut `line` to at most `width` screen columns. ANSI CSI escape sequences
 /// (e.g. colors kept by `--color`) are copied through without counting toward
 /// the width, and a reset is appended if the line was cut mid-color.
 fn truncate_visible(line: &str, width: usize) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut visible = 0usize;
+    let mut col = 0usize;
     let mut saw_escape = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
+    for (p, is_escape) in pieces(line) {
+        if is_escape {
             saw_escape = true;
-            out.push(c);
-            out.push(chars.next().unwrap());
-            // Parameter/intermediate bytes, then a final byte in '@'..='~'.
-            for c2 in chars.by_ref() {
-                out.push(c2);
-                if ('@'..='~').contains(&c2) { break; }
-            }
+            out.push_str(p);
             continue;
         }
-        if visible == width {
+        let w = char_width(p.chars().next().unwrap(), col);
+        if col + w > width {
             if saw_escape { out.push_str("\x1b[0m"); }
             return out;
         }
-        out.push(c);
-        visible += 1;
+        out.push_str(p);
+        col += w;
     }
     out
 }
 
+/// Lays out `frame` on a `cols` x `rows` screen. Returns the lines that fit,
+/// each with the number of screen rows it takes once the terminal wraps it.
+/// Lines past the bottom are dropped, and a line that only partly fits is cut
+/// so the screen never scrolls.
+fn fit_to_screen(frame: &str, cols: usize, rows: usize) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for line in frame.lines() {
+        if used >= rows { break; }
+        let w = visible_width(line);
+        let h = if w == 0 { 1 } else { (w + cols - 1) / cols };
+        let left = rows - used;
+        if h <= left {
+            out.push((line.to_string(), h));
+            used += h;
+        } else {
+            out.push((truncate_visible(line, left * cols), left));
+            used = rows;
+        }
+    }
+    out
+}
+
+/// Draws `frame` over the previous one without blanking the screen first.
+/// Each row is cleared just before it is written, so a shorter line never
+/// leaves the end of a longer old one behind. Clearing before writing (not
+/// after) matters: erasing after a line that fills the full width would wipe
+/// its last character on terminals that defer the wrap.
+fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::io::Result<()> {
+    let mut row: u16 = 0;
+    for (line, h) in fit_to_screen(frame, cols as usize, rows as usize) {
+        let h = h as u16;
+        for r in row..row + h {
+            queue!(out, MoveTo(0, r), Clear(ClearType::CurrentLine))?;
+        }
+        queue!(out, MoveTo(0, row))?;
+        out.write_all(line.as_bytes())?;
+        // Don't let an unterminated color bleed into the next line's clear.
+        if line.contains('\x1b') { out.write_all(b"\x1b[0m")?; }
+        row += h;
+    }
+    if row < rows {
+        queue!(out, MoveTo(0, row), Clear(ClearType::FromCursorDown))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::truncate_visible;
+    use super::{fit_to_screen, truncate_visible, visible_width};
 
     #[test]
     fn short_line_unchanged() {
@@ -328,9 +419,24 @@ mod tests {
     }
 
     #[test]
+    fn wide_chars_counted_as_two() {
+        assert_eq!(visible_width("日本語"), 6);
+        assert_eq!(truncate_visible("日本語", 4), "日本");
+        // A wide char that would straddle the edge is dropped, not split.
+        assert_eq!(truncate_visible("日本語", 5), "日本");
+    }
+
+    #[test]
+    fn tabs_advance_to_next_stop() {
+        assert_eq!(visible_width("\tx"), 9);
+        assert_eq!(visible_width("abc\tx"), 9);
+    }
+
+    #[test]
     fn escapes_do_not_count_toward_width() {
         // 3 visible chars fit exactly; the color codes must not push it over.
         let s = "\x1b[31mred\x1b[0m";
+        assert_eq!(visible_width(s), 3);
         assert_eq!(truncate_visible(s, 3), s);
     }
 
@@ -342,5 +448,39 @@ mod tests {
     #[test]
     fn plain_cut_has_no_reset() {
         assert!(!truncate_visible("abcdef", 2).contains('\x1b'));
+    }
+
+    fn heights(v: &[(String, usize)]) -> Vec<usize> { v.iter().map(|(_, h)| *h).collect() }
+
+    #[test]
+    fn fit_counts_wrapped_rows() {
+        let frame = format!("{}\n\n{}\nshort\n", "a".repeat(10), "b".repeat(25));
+        let fit = fit_to_screen(&frame, 10, 24);
+        // exactly 10 cols = 1 row; empty = 1 row; 25 cols = 3 rows.
+        assert_eq!(heights(&fit), vec![1, 1, 3, 1]);
+    }
+
+    #[test]
+    fn fit_drops_lines_past_bottom() {
+        let frame: String = (1..=50).map(|i| format!("line{}\n", i)).collect();
+        let fit = fit_to_screen(&frame, 80, 10);
+        assert_eq!(fit.len(), 10);
+        assert_eq!(fit.last().unwrap().0, "line10");
+    }
+
+    #[test]
+    fn fit_cuts_line_that_partly_fits() {
+        let frame = format!("one\ntwo\n{}\n", "c".repeat(30));
+        let fit = fit_to_screen(&frame, 10, 4);
+        // 2 rows left for a 3-row line: cut to 20 columns.
+        assert_eq!(heights(&fit), vec![1, 1, 2]);
+        assert_eq!(fit[2].0, "c".repeat(20));
+    }
+
+    #[test]
+    fn fit_strips_crlf() {
+        let fit = fit_to_screen("a\r\nb\r\n", 10, 5);
+        assert_eq!(fit[0].0, "a");
+        assert_eq!(fit[1].0, "b");
     }
 }
