@@ -41,9 +41,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
+      # Also lint the Windows-only code paths (cmd.exe / PowerShell), which the
+      # Linux build above never compiles. Checking doesn't need a linker.
+      - name: Run clippy (Windows target)
+        run: cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 
   msrv:
     # Checks the rust-version promised in Cargo.toml (1.87) really builds.

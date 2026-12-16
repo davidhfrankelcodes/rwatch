@@ -7,6 +7,8 @@ use crossterm::{
     cursor::{MoveTo, Hide, Show},
     event::read,
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     io::{stdout, Read, Write, IsTerminal},
     path::Path,
@@ -165,12 +167,16 @@ fn main() -> Result<()> {
                 #[cfg(windows)]
                 let c = if powershell_flag {
                     let mut c = ProcCommand::new("powershell.exe");
-                    c.args(&["-Command", &cmd_str]);
+                    c.args(["-Command", &cmd_str]);
                     c
                 } else {
-                    // /S makes cmd.exe correctly strip both outer quotes from the argument.
+                    // Pass the command line to cmd.exe verbatim. Rust's normal
+                    // argument quoting escapes embedded quotes as \", which
+                    // cmd.exe doesn't understand (breaking e.g. findstr "a b"),
+                    // so wrap it in one pair of quotes ourselves: /S makes cmd
+                    // strip exactly that outer pair and run the rest as-is.
                     let mut c = ProcCommand::new("cmd");
-                    c.args(&["/S", "/C", &cmd_str]);
+                    c.args(["/S", "/C"]).raw_arg(format!("\"{}\"", cmd_str));
                     c
                 };
                 #[cfg(not(windows))]

@@ -695,6 +695,23 @@ fn test_stdout_stderr_interleaved_in_order() {
     );
 }
 
+/// Double quotes inside the command must reach the shell unchanged.
+/// Regression (Windows): Rust's default argument quoting turned `"` into `\"`,
+/// which cmd.exe doesn't understand, so quoted paths and arguments broke.
+#[test]
+fn test_command_with_double_quotes() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "echo \"dq_one dq_two\""];
+    let (ok, out, err) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(ok, "stderr: {}", err);
+    assert!(!clean.contains('\\'), "quotes should not be backslash-escaped; got: {}", clean);
+    // cmd.exe's echo prints the quotes; sh's echo removes them.
+    #[cfg(windows)]
+    assert!(clean.contains("\"dq_one dq_two\""), "got: {}", clean);
+    #[cfg(not(windows))]
+    assert!(clean.contains("dq_one dq_two"), "got: {}", clean);
+}
+
 /// A command that produces no output at all should not crash rwatch.
 #[test]
 fn test_empty_stdout_no_crash() {
