@@ -1584,3 +1584,32 @@ fn test_closed_output_pipe_exits_quietly() {
     assert!(!stderr.contains("panicked"), "rwatch panicked: {}", stderr);
     assert!(status.success(), "should exit 0 quietly; status {:?}, stderr: {}", status, stderr);
 }
+
+// ── errexit (-e) ─────────────────────────────────────────────────────────────
+// The "press any key" wait needs a real terminal, so these cover the
+// non-interactive path: with no terminal to read a key from, rwatch exits.
+
+/// -e with a failing command and no terminal: report the error and exit
+/// promptly with the command's exit code, instead of blocking on a key.
+#[test]
+fn test_errexit_without_terminal_exits_with_code() {
+    let args: Vec<&str> = vec!["-e", "-n", "0.1", "--", "exit 3"];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10))
+        .expect("-e without a terminal should exit, not wait for a key");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "exit code should propagate; stdout: {}", stdout);
+    assert!(stdout.contains("Command error"), "error should be reported; stdout: {}", stdout);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+}
+
+/// -e only reacts to failures: a succeeding command keeps being watched.
+#[test]
+fn test_errexit_keeps_running_on_success() {
+    let mut args: Vec<String> = vec!["-e".into(), "-n".into(), "0.1".into(), "--".into()];
+    args.extend(echo_cmd("errexit_ok"));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    assert!(
+        run_rwatch_timeout(&args_ref, Duration::from_millis(1000)).is_none(),
+        "-e with a succeeding command should keep running"
+    );
+}
