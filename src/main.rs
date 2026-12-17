@@ -5,12 +5,12 @@ use crossterm::{
     execute, queue,
     terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
     cursor::{MoveTo, Hide, Show},
-    event::read,
+    event::{self, Event, KeyEventKind},
 };
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
-    io::{stdout, Read, Write, IsTerminal},
+    io::{stdin, stdout, Read, Write, IsTerminal},
     path::Path,
     time::{Duration, Instant},
     process::{Command as ProcCommand, ExitStatus, Stdio},
@@ -275,9 +275,21 @@ fn main() -> Result<()> {
             }
             if chgexit && prev.as_deref().is_some_and(|p| p != stdout_str) { break; }
             if errexit && !status.success() {
-                writeln!(stdout(), "\nCommand error, press any key to exit...")?;
-                stdout().flush()?;
-                read()?;
+                // Freeze the last output and wait for a key, like watch -e.
+                // Without a terminal there's no one to press a key: just exit.
+                if is_tty && stdin().is_terminal() {
+                    let mut out = stdout();
+                    if let Ok((_, rows)) = crossterm::terminal::size() {
+                        queue!(out, MoveTo(0, rows.saturating_sub(1)), Clear(ClearType::CurrentLine))?;
+                    }
+                    // Reverse video so the prompt stands out from the output.
+                    write!(out, "\x1b[7mCommand exited with status {}. Press any key to exit.\x1b[0m", status_code)?;
+                    out.flush()?;
+                    wait_for_key()?;
+                } else {
+                    writeln!(stdout(), "\nCommand error: exited with status {}.", status_code)?;
+                    stdout().flush()?;
+                }
                 break;
             }
             prev = Some(stdout_str);
@@ -316,6 +328,29 @@ fn main() -> Result<()> {
         std::process::exit(last_status);
     }
     Ok(())
+}
+
+/// Blocks until a key is pressed. Raw mode is on while waiting, so any key
+/// counts (not just Enter), and resize, mouse and focus events are ignored.
+/// Keys typed earlier, while rwatch was still refreshing, are discarded first.
+fn wait_for_key() -> std::io::Result<()> {
+    crossterm::terminal::enable_raw_mode()?;
+    let result = (|| {
+        while event::poll(Duration::ZERO)? {
+            event::read()?;
+        }
+        loop {
+            // Windows reports key releases too; only a press should count.
+            if let Event::Key(k) = event::read()? {
+                if k.kind != KeyEventKind::Release {
+                    return Ok(());
+                }
+            }
+        }
+    })();
+    // Always leave raw mode, even if reading failed.
+    let _ = crossterm::terminal::disable_raw_mode();
+    result
 }
 
 /// Runs `cmd` in `cwd` with its stdout and stderr sent to the same pipe, so
