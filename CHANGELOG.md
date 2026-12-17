@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to rwatch are listed here.
+
+## [0.2.0] - 2026-12-16
+
+This release makes rwatch behave much more like `watch`. Several defaults
+changed, so check **Changed** before upgrading.
+
+### Changed
+- **Long lines now wrap by default.** Before, they were cut off with `…`,
+  which is what `watch -w` does. `-w/--no-wrap` now cuts lines at the screen
+  width (it previously did nothing).
+- **stderr is shown.** The command's stdout and stderr are displayed together,
+  in the order they were written, like `watch`. Before, stderr was dropped, so
+  error messages (compiler errors, "command not found") never appeared.
+- **`-x/--exec` passes each argument as-is.** Arguments containing spaces,
+  quotes or backslashes are no longer split or altered. A single argument
+  (`rwatch -x -- "ls -l"`) is still split into words, as before.
+- **`-e/--errexit` waits for any key**, not just Enter, and shows the exit
+  status in a prompt on the bottom row. Without a terminal (e.g. in a script)
+  it reports the error and exits with the command's status instead of waiting.
+- **`-q/--equexit` must be a whole number of 1 or more.** Invalid values are
+  now an error; they used to be treated as 0.
+- Requires Rust 1.87 or newer to build.
+
+### Fixed
+- `-g/--chgexit` exited right after the first run. It now exits only when the
+  output differs from the previous run.
+- `-q/--equexit` exited one run early when the command printed nothing.
+- Shorter output left the ends of longer previous lines on screen.
+- Output taller than the terminal scrolled the screen and pushed the title off.
+  Output is now cut at the bottom of the screen, and the title stays on one row.
+- `-e/--errexit` exited when the terminal was resized.
+- On Windows, commands containing double quotes failed
+  (e.g. `rwatch -- findstr "two words" file.txt`).
+- Piping rwatch's output into a command that exits early (`rwatch ... | head`)
+  crashed with a "Broken pipe" panic. rwatch now exits quietly.
+- Wide characters (e.g. CJK), tabs and color codes are measured correctly when
+  wrapping and cutting lines.
+
+### Added
+- Continuous integration on Linux, macOS and Windows.
+
+## [0.1.4] and earlier
+
+See the [git history](https://github.com/davidhfrankelcodes/rwatch/commits/main).
+
+[0.2.0]: https://github.com/davidhfrankelcodes/rwatch/compare/94bb397...v0.2.0
+[0.1.4]: https://crates.io/crates/rwatch/0.1.4

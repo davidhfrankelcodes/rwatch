@@ -1,6 +1,6 @@
 [package]
 name = "rwatch"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.87"
 authors = ["David H. Frankel"]
@@ -11,6 +11,8 @@ documentation = "https://docs.rs/rwatch"
 readme = "README.md"
 keywords = ["watch", "cli", "terminal", "diff", "color"]
 categories = ["command-line-utilities", "development-tools::debugging", "os::unix-apis"]
+# Maintainer-only files that installers of the crate don't need.
+exclude = [".github/", "scripts/", "publish.sh"]
 
 [dependencies]
 anyhow = "1.0"
