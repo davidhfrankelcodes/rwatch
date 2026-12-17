@@ -24,7 +24,7 @@ use unicode_width::UnicodeWidthChar;
 
 fn main() -> Result<()> {
     let matches = Command::new("rwatch")
-        .version("0.1.4")
+        .version(env!("CARGO_PKG_VERSION"))
         .about("execute a program periodically, showing output fullscreen")
         .arg(Arg::new("differences")
             .short('d')
@@ -61,6 +61,7 @@ fn main() -> Result<()> {
         .arg(Arg::new("equexit")
             .short('q').long("equexit")
             .value_name("cycles")
+            .value_parser(clap::value_parser!(u32).range(1..))
             .help("Exit when output does not change for given cycles"))
         .arg(Arg::new("color")
             .short('c').long("color")
@@ -100,7 +101,7 @@ fn main() -> Result<()> {
     let beep = matches.get_flag("beep");
     let errexit = matches.get_flag("errexit");
     let chgexit = matches.get_flag("chgexit");
-    let equexit = matches.get_one::<String>("equexit").map(|s| s.parse::<u32>().unwrap_or(0));
+    let equexit = matches.get_one::<u32>("equexit").copied();
     let color = matches.get_flag("color");
     let exec_flag = matches.get_flag("exec");
     let no_wrap = matches.get_flag("no_wrap");
@@ -194,7 +195,7 @@ fn main() -> Result<()> {
             last_status = status_code;
 
             if beep && !status.success() {
-                print!("\x07"); stdout().flush()?;
+                write!(stdout(), "\x07")?; stdout().flush()?;
             }
 
             let mut stdout_str = String::from_utf8_lossy(&raw_output).to_string();
@@ -262,7 +263,7 @@ fn main() -> Result<()> {
                 }
                 out.flush()?;
             } else {
-                print!("{}", frame);
+                write!(stdout(), "{}", frame)?;
                 stdout().flush()?;
             }
 
@@ -274,7 +275,7 @@ fn main() -> Result<()> {
             }
             if chgexit && prev.as_deref().is_some_and(|p| p != stdout_str) { break; }
             if errexit && !status.success() {
-                println!("\nCommand error, press any key to exit...");
+                writeln!(stdout(), "\nCommand error, press any key to exit...")?;
                 stdout().flush()?;
                 read()?;
                 break;
@@ -300,6 +301,15 @@ fn main() -> Result<()> {
         let _ = execute!(stdout(), LeaveAlternateScreen, Show);
     }
 
+    // Whoever was reading our output (e.g. `rwatch ... | head`) has gone away:
+    // that's a normal way to stop, not an error, so exit quietly.
+    if let Err(e) = &loop_result {
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+        {
+            return Ok(());
+        }
+    }
     loop_result?;
 
     if last_status != 0 {
