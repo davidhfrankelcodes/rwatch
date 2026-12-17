@@ -922,8 +922,9 @@ fn test_version_flag() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        text.contains("0.1"),
-        "version output should contain version number; got: {}", text
+        text.contains(env!("CARGO_PKG_VERSION")),
+        "--version should print the version from Cargo.toml ({}); got: {}",
+        env!("CARGO_PKG_VERSION"), text
     );
 }
 
@@ -1528,4 +1529,58 @@ fn test_unix_large_output_no_deadlock() {
     // 2 runs x (stdout + stderr) = 4 complete sequences ending in 100000.
     let ends = stdout.lines().filter(|l| *l == "100000").count();
     assert_eq!(ends, 4, "expected all output from both streams on both runs");
+}
+
+// ── argument validation & output pipe closing ────────────────────────────────
+
+/// -q must be a positive whole number. Anything else is a usage error, not a
+/// silent "exit after the first run" (regression: bad values became 0).
+#[test]
+fn test_equexit_invalid_values_rejected() {
+    for bad in ["abc", "0", "-1", "1.5"] {
+        let args: Vec<&str> = vec!["-q", bad, "-n", "0.1", "--", "echo", "x"];
+        let out = run_rwatch_timeout(&args, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("-q {} should be rejected, not run", bad));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "-q {} should exit non-zero", bad);
+        assert!(stderr.contains("error"),
+            "-q {}: should print a usage error; stderr: {}", bad, stderr);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Every "),
+            "-q {}: the command should never have run", bad);
+    }
+}
+
+/// When whatever is reading rwatch's output goes away (e.g. `rwatch ... | head`),
+/// rwatch must exit quietly instead of panicking with "Broken pipe".
+#[test]
+fn test_closed_output_pipe_exits_quietly() {
+    use std::io::Read;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rwatch"))
+        .args(["-n", "0.1", "--", "echo pipe_test"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rwatch");
+    // Read the start of the output, then close our end of the pipe, like
+    // `head` does once it has what it needs.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut first = [0u8; 16];
+    stdout.read_exact(&mut first).expect("rwatch produced no output");
+    drop(stdout);
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait failed") {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("rwatch kept running after its output pipe was closed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    assert!(!stderr.contains("panicked"), "rwatch panicked: {}", stderr);
+    assert!(status.success(), "should exit 0 quietly; status {:?}, stderr: {}", status, stderr);
 }
