@@ -14,6 +14,9 @@ All notable changes to rwatch are listed here.
   highlighted on the first run. With `-d=permanent`, every position that has
   changed since the first run stays highlighted. The previous `+`/`-` line
   markers are still available with `--diff-style=lines`.
+- **The header matches `watch`.** It now shows the hostname and date, as
+  `hostname: Tue Dec 22 14:03:00 2026`, against the right edge of the screen.
+  A long command is cut to make room for it. The date was `2026-12-22 14:03:00`.
 
 ## [0.2.0] - 2026-12-16
 
