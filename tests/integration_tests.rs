@@ -1309,6 +1309,199 @@ fn test_windows_exec_flag_with_cmd_binary() {
     assert!(clean.contains("win_exec_direct_ok"), "output: {}", clean);
 }
 
+/// cmd.exe expands %VAR% environment variables in the watched command.
+#[cfg(windows)]
+#[test]
+fn test_windows_env_var_expansion() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "echo %RWATCH_TEST_VAR%"];
+    let (ok, out, err) = run_rwatch_with_env(&args, "RWATCH_TEST_VAR", "win_env_expanded");
+    assert!(ok, "stderr: {}", err);
+    assert!(strip_terminal_codes(&out).contains("win_env_expanded"), "got: {}", out);
+}
+
+/// A single `&` (cmd.exe's unconditional separator) runs both commands.
+#[cfg(windows)]
+#[test]
+fn test_windows_single_ampersand_chaining() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "echo amp_first & echo amp_second"];
+    let (ok, out, err) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(ok, "stderr: {}", err);
+    assert!(clean.contains("amp_first") && clean.contains("amp_second"), "got: {}", clean);
+}
+
+/// `||` runs the fallback when the first command fails; the overall exit is 0.
+#[cfg(windows)]
+#[test]
+fn test_windows_or_fallback() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "cmd /c exit 5 || echo fallback_ran"];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "fallback should make the command succeed; stderr: {}", err);
+    assert!(strip_terminal_codes(&out).contains("fallback_ran"), "got: {}", out);
+}
+
+/// A quoted argument containing a space reaches the program intact through
+/// cmd.exe (regression: Rust's \" escaping broke findstr "a b").
+#[cfg(windows)]
+#[test]
+fn test_windows_quoted_search_string_with_space() {
+    let args: Vec<&str> = vec![
+        "-q", "1", "-n", "0.1", "-t", "--",
+        "(echo xa by& echo a& echo b) | findstr /C:\"a b\"",
+    ];
+    let (ok, out, err) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(ok, "findstr should find a match; stderr: {}, out: {}", err, clean);
+    assert!(clean.contains("xa by"), "matching line missing: {}", clean);
+    assert!(!clean.lines().any(|l| l.trim() == "a" || l.trim() == "b"),
+        "only the line containing \"a b\" should match: {}", clean);
+}
+
+/// Unknown commands: cmd.exe exits non-zero and its error message is shown.
+#[cfg(windows)]
+#[test]
+fn test_windows_command_not_found() {
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "no_such_cmd_rwatch_xyz"];
+    let (ok, out, _) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(!ok, "unknown command should exit non-zero");
+    assert!(
+        clean.contains("no_such_cmd_rwatch_xyz") && clean.contains("not recognized"),
+        "cmd.exe's 'not recognized' error should be shown; got: {}", clean
+    );
+}
+
+/// --exec passes each argument through intact: one containing a space must
+/// reach the program as a single argument.
+#[cfg(windows)]
+#[test]
+fn test_windows_exec_preserves_args_with_spaces() {
+    let f = counter_file("exec_spaces");
+    fs::write(&f, "xa by\r\na\r\nb\r\n").unwrap();
+    let path = f.display().to_string();
+    let args: Vec<&str> = vec![
+        "-x", "-q", "1", "-n", "0.1", "-t", "--",
+        "findstr.exe", "/C:a b", &path,
+    ];
+    let (ok, out, err) = run_rwatch(&args);
+    let _ = fs::remove_file(&f);
+    let clean = strip_terminal_codes(&out);
+    assert!(ok, "stderr: {}, out: {}", err, clean);
+    assert!(clean.contains("xa by"), "got: {}", clean);
+    assert!(!clean.lines().any(|l| l.trim() == "a" || l.trim() == "b"),
+        "'/C:a b' should arrive as one argument; got: {}", clean);
+}
+
+/// --exec shows the program's stderr too, not just the shell path.
+#[cfg(windows)]
+#[test]
+fn test_windows_exec_stderr_shown() {
+    let args: Vec<&str> = vec![
+        "-x", "-q", "1", "-n", "0.1", "-t", "--",
+        "cmd.exe", "/C", "echo", "exec_err_xyz", "1>&2",
+    ];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    assert!(strip_terminal_codes(&out).contains("exec_err_xyz"), "got: {}", out);
+}
+
+/// --exec propagates the program's exit code.
+#[cfg(windows)]
+#[test]
+fn test_windows_exec_exit_code_propagated() {
+    let args: Vec<&str> = vec!["-x", "-q", "1", "-n", "0.1", "--", "cmd.exe", "/C", "exit", "9"];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10)).expect("rwatch should exit");
+    assert_eq!(out.status.code(), Some(9));
+}
+
+/// --powershell: text written to stderr is shown.
+#[cfg(windows)]
+#[test]
+fn test_powershell_stderr_shown() {
+    let args: Vec<&str> = vec![
+        "--powershell", "-q", "1", "-n", "0.1", "-t", "--",
+        "[Console]::Error.WriteLine('ps_err_xyz')",
+    ];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    assert!(strip_terminal_codes(&out).contains("ps_err_xyz"), "got: {}", out);
+}
+
+/// --powershell: double quotes (and the string interpolation they enable)
+/// reach PowerShell unchanged.
+#[cfg(windows)]
+#[test]
+fn test_powershell_double_quotes() {
+    let args: Vec<&str> = vec![
+        "--powershell", "-q", "1", "-n", "0.1", "-t", "--",
+        "$v = 'interp'; Write-Output \"ps dq $v ok\"",
+    ];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    assert!(strip_terminal_codes(&out).contains("ps dq interp ok"), "got: {}", out);
+}
+
+/// --powershell: an unknown command fails and PowerShell's error is shown.
+#[cfg(windows)]
+#[test]
+fn test_powershell_command_not_found() {
+    let args: Vec<&str> = vec!["--powershell", "-q", "1", "-n", "0.1", "-t", "--", "No-SuchCmdRwatchXyz"];
+    let (ok, out, _) = run_rwatch(&args);
+    let clean = strip_terminal_codes(&out);
+    assert!(!ok, "unknown cmdlet should exit non-zero");
+    assert!(clean.contains("No-SuchCmdRwatchXyz"), "error should name the command; got: {}", clean);
+}
+
+/// --powershell: environment variables are visible as $env:NAME.
+#[cfg(windows)]
+#[test]
+fn test_powershell_env_var() {
+    let args: Vec<&str> = vec!["--powershell", "-q", "1", "-n", "0.1", "-t", "--", "Write-Output $env:RWATCH_TEST_VAR"];
+    let (ok, out, err) = run_rwatch_with_env(&args, "RWATCH_TEST_VAR", "ps_env_expanded");
+    assert!(ok, "stderr: {}", err);
+    assert!(strip_terminal_codes(&out).contains("ps_env_expanded"), "got: {}", out);
+}
+
+/// Without -c, color codes are stripped from stderr as well as stdout.
+#[cfg(windows)]
+#[test]
+fn test_windows_no_color_strips_ansi_from_stderr() {
+    let args: Vec<&str> = vec![
+        "--powershell", "-q", "1", "-n", "0.1", "-t", "--",
+        "$e = [char]27; [Console]::Error.WriteLine(\"$e[31merr_red$e[0m\")",
+    ];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    assert!(out.contains("err_red"), "got: {:?}", out);
+    assert!(!out.contains("\x1b[31m"), "color code should be stripped; got: {:?}", out);
+}
+
+/// Output far bigger than a pipe buffer must be read fully without
+/// deadlocking, now that stdout and stderr share one pipe.
+#[cfg(windows)]
+#[test]
+fn test_windows_large_output_no_deadlock() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let out = Command::new(env!("CARGO_BIN_EXE_rwatch"))
+            .args([
+                "--powershell", "-q", "1", "-n", "0.1", "-t", "--",
+                "$s = (1..100000) -join [Environment]::NewLine; \
+                 [Console]::Out.WriteLine($s); [Console]::Error.WriteLine($s)",
+            ])
+            .output();
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(Duration::from_secs(60))
+        .expect("large output should not deadlock")
+        .expect("failed to run rwatch");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // 2 runs x (stdout + stderr) = 4 complete sequences ending in 100000.
+    let ends = stdout.lines().filter(|l| l.trim() == "100000").count();
+    assert_eq!(ends, 4, "expected all output from both streams on both runs");
+}
+
 // ── Unix-only (extended) ──────────────────────────────────────────────────────
 
 /// --exec bypasses the shell, so $HOME is received literally by /bin/echo.
