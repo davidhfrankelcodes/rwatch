@@ -5,7 +5,7 @@ use crossterm::{
     execute, queue,
     terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
     cursor::{MoveTo, Hide, Show},
-    event::{self, Event, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
 };
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -32,7 +32,13 @@ fn main() -> Result<()> {
             .value_name("permanent")
             .num_args(0..=1)
             .require_equals(true)
-            .help("Highlight differences; use '=permanent' to keep all changes since first"))
+            .help("Highlight changes between runs; with '=permanent', keep highlighting everything that has changed since the first run"))
+        .arg(Arg::new("diff_style")
+            .long("diff-style")
+            .value_name("style")
+            .value_parser(["highlight", "lines"])
+            .default_value("highlight")
+            .help("How -d shows changes: 'highlight' changed characters in reverse video (like watch), or mark added/removed 'lines' with +/- (implies -d)"))
         .arg(Arg::new("interval")
             .short('n').long("interval")
             .value_name("seconds")
@@ -86,7 +92,10 @@ fn main() -> Result<()> {
             .num_args(1..))
         .get_matches();
 
-    let diff_flag = matches.contains_id("differences");
+    // Asking for a diff style also turns diffs on.
+    let style_given = matches.value_source("diff_style") == Some(ValueSource::CommandLine);
+    let diff_flag = matches.contains_id("differences") || style_given;
+    let diff_lines = matches.get_one::<String>("diff_style").is_some_and(|s| s == "lines");
     let perm_flag = matches.get_one::<String>("differences").map(|v| v == "permanent").unwrap_or(false);
     let interval_secs: f64 = if let Some(ValueSource::CommandLine) = matches.value_source("interval") {
         matches.get_one::<String>("interval").unwrap().parse()?
@@ -121,6 +130,8 @@ fn main() -> Result<()> {
     let is_tty = stdout().is_terminal();
 
     let entered_alt = is_tty && execute!(stdout(), EnterAlternateScreen, Hide).is_ok();
+    // Space and q work only when someone is at a terminal to press them.
+    let keys = is_tty && stdin().is_terminal();
 
     // Ctrl+C sends on this channel so the loop can clean up before exiting.
     let (ctrlc_tx, ctrlc_rx) = mpsc::channel::<()>();
@@ -130,6 +141,8 @@ fn main() -> Result<()> {
     // first run is never treated as "changed" (-g) or "unchanged" (-q).
     let mut prev: Option<String> = None;
     let mut base: Option<String> = None;
+    // For -d=permanent highlighting: every (line, char) position that has changed so far.
+    let mut changed_cells: Vec<Vec<bool>> = Vec::new();
     let mut equal_count = 0u32;
     let mut next = Instant::now();
     let ansi_regex = Regex::new(r"\x1b\[.*?[@-~]").unwrap();
@@ -231,7 +244,14 @@ fn main() -> Result<()> {
                 base = Some(stdout_str.clone());
             }
 
-            if diff_flag {
+            if diff_flag && !diff_lines {
+                // Like watch: nothing is highlighted on the first run.
+                match prev.as_deref() {
+                    Some(old) => frame.push_str(&highlight_changes(
+                        old, &stdout_str, perm_flag.then_some(&mut changed_cells))),
+                    None => frame.push_str(&stdout_str),
+                }
+            } else if diff_flag {
                 let base_str = base.as_deref().unwrap_or("");
                 let ref_text = if perm_flag { base_str } else { prev.as_deref().unwrap_or("") };
                 let changes = Changeset::new(ref_text, &stdout_str, "\n");
@@ -300,9 +320,11 @@ fn main() -> Result<()> {
             } else {
                 interval
             };
-            match ctrlc_rx.recv_timeout(sleep_dur) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            match wait_interval(sleep_dur, &ctrlc_rx, keys)? {
+                Wake::Timeout => {}
+                // Space: run again now; with -p, the schedule restarts from here.
+                Wake::RunNow => next = Instant::now(),
+                Wake::Quit => break,
             }
         }
         Ok(())
@@ -345,6 +367,62 @@ fn wait_for_key() -> std::io::Result<()> {
                 if k.kind != KeyEventKind::Release {
                     return Ok(());
                 }
+            }
+        }
+    })();
+    // Always leave raw mode, even if reading failed.
+    let _ = crossterm::terminal::disable_raw_mode();
+    result
+}
+
+/// What ended the wait between runs.
+#[derive(Debug, PartialEq)]
+enum Wake {
+    /// The interval passed.
+    Timeout,
+    /// Space was pressed: run the command again right away.
+    RunNow,
+    /// q or Ctrl+C: stop watching.
+    Quit,
+}
+
+/// The action for a key pressed between runs, like watch: Space runs the
+/// command now, q quits. Ctrl+C quits too, since raw mode turns it into a key.
+fn key_action(k: &KeyEvent) -> Option<Wake> {
+    // Windows reports key releases too; only a press should count.
+    if k.kind == KeyEventKind::Release { return None; }
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Char('c') | KeyCode::Char('C') if ctrl => Some(Wake::Quit),
+        KeyCode::Char('q') | KeyCode::Char('Q') if !ctrl => Some(Wake::Quit),
+        KeyCode::Char(' ') => Some(Wake::RunNow),
+        _ => None,
+    }
+}
+
+/// Waits `dur` before the next run, ending early on Ctrl+C or, when `keys` is
+/// set, on Space or q. Raw mode is only on during this wait, so Ctrl+C still
+/// interrupts a running command the usual way.
+fn wait_interval(dur: Duration, ctrlc_rx: &mpsc::Receiver<()>, keys: bool) -> std::io::Result<Wake> {
+    if !keys {
+        return Ok(match ctrlc_rx.recv_timeout(dur) {
+            Err(mpsc::RecvTimeoutError::Timeout) => Wake::Timeout,
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => Wake::Quit,
+        });
+    }
+    let deadline = Instant::now() + dur;
+    crossterm::terminal::enable_raw_mode()?;
+    let result: std::io::Result<Wake> = (|| loop {
+        match ctrlc_rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return Ok(Wake::Quit),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Ok(Wake::Timeout); }
+        // Wake at least every 100 ms to notice a Ctrl+C signal.
+        if event::poll(left.min(Duration::from_millis(100)))? {
+            if let Event::Key(k) = event::read()? {
+                if let Some(w) = key_action(&k) { return Ok(w); }
             }
         }
     })();
@@ -432,6 +510,61 @@ fn truncate_visible(line: &str, width: usize) -> String {
     out
 }
 
+/// Reverse video on / off, which watch uses to mark changes.
+const HL_ON: &str = "\x1b[7m";
+const HL_OFF: &str = "\x1b[27m";
+
+/// Highlights, in reverse video, each character of `new` that differs from the
+/// character at the same line and position in `old`, like watch -d. Escape
+/// sequences (kept by --color) don't count as positions and are copied through.
+///
+/// With `sticky` (-d=permanent), every position that has ever changed is
+/// recorded there and stays highlighted, even if it later changes back.
+fn highlight_changes(old: &str, new: &str, mut sticky: Option<&mut Vec<Vec<bool>>>) -> String {
+    let old_lines: Vec<Vec<char>> = old.lines()
+        .map(|l| pieces(l).filter(|(_, esc)| !esc).filter_map(|(p, _)| p.chars().next()).collect())
+        .collect();
+    let mut out = String::with_capacity(new.len() + 32);
+    for (i, seg) in new.split_inclusive('\n').enumerate() {
+        let (line, ending) = if let Some(l) = seg.strip_suffix("\r\n") {
+            (l, "\r\n")
+        } else if let Some(l) = seg.strip_suffix('\n') {
+            (l, "\n")
+        } else {
+            (seg, "")
+        };
+        let old_line = old_lines.get(i).map_or(&[][..], |v| v.as_slice());
+        let mut col = 0usize;
+        let mut on = false;
+        for (p, is_escape) in pieces(line) {
+            if is_escape {
+                out.push_str(p);
+                // The command's own codes (e.g. a reset) may turn reverse off.
+                if on { out.push_str(HL_ON); }
+                continue;
+            }
+            let c = p.chars().next().unwrap();
+            let mut hl = old_line.get(col) != Some(&c);
+            if let Some(cells) = sticky.as_deref_mut() {
+                if cells.len() <= i { cells.resize(i + 1, Vec::new()); }
+                let row = &mut cells[i];
+                if row.len() <= col { row.resize(col + 1, false); }
+                row[col] |= hl;
+                hl = row[col];
+            }
+            if hl != on {
+                out.push_str(if hl { HL_ON } else { HL_OFF });
+                on = hl;
+            }
+            out.push_str(p);
+            col += 1;
+        }
+        if on { out.push_str(HL_OFF); }
+        out.push_str(ending);
+    }
+    out
+}
+
 /// Lays out `frame` on a `cols` x `rows` screen. Returns the lines that fit,
 /// each with the number of screen rows it takes once the terminal wraps it.
 /// Lines past the bottom are dropped, and a line that only partly fits is cut
@@ -481,7 +614,69 @@ fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_to_screen, truncate_visible, visible_width};
+    use super::{fit_to_screen, highlight_changes, key_action, truncate_visible, visible_width, Wake};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent { KeyEvent::new(code, mods) }
+
+    #[test]
+    fn keys_space_runs_now_q_quits() {
+        assert_eq!(key_action(&press(KeyCode::Char(' '), KeyModifiers::NONE)), Some(Wake::RunNow));
+        assert_eq!(key_action(&press(KeyCode::Char('q'), KeyModifiers::NONE)), Some(Wake::Quit));
+        assert_eq!(key_action(&press(KeyCode::Char('Q'), KeyModifiers::SHIFT)), Some(Wake::Quit));
+        assert_eq!(key_action(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Wake::Quit));
+    }
+
+    #[test]
+    fn keys_others_ignored() {
+        assert_eq!(key_action(&press(KeyCode::Char('x'), KeyModifiers::NONE)), None);
+        assert_eq!(key_action(&press(KeyCode::Char('c'), KeyModifiers::NONE)), None);
+        assert_eq!(key_action(&press(KeyCode::Char('q'), KeyModifiers::CONTROL)), None);
+        assert_eq!(key_action(&press(KeyCode::Enter, KeyModifiers::NONE)), None);
+        let mut release = press(KeyCode::Char('q'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert_eq!(key_action(&release), None, "key releases must not count");
+    }
+
+    #[test]
+    fn highlight_unchanged_output_has_no_codes() {
+        assert_eq!(highlight_changes("abc\ndef\n", "abc\ndef\n", None), "abc\ndef\n");
+    }
+
+    #[test]
+    fn highlight_marks_changed_chars_only() {
+        assert_eq!(highlight_changes("12:00:05\n", "12:00:17\n", None),
+            "12:00:\x1b[7m17\x1b[27m\n");
+    }
+
+    #[test]
+    fn highlight_marks_new_lines_and_longer_lines() {
+        assert_eq!(highlight_changes("ab\n", "abc\nx\n", None),
+            "ab\x1b[7mc\x1b[27m\n\x1b[7mx\x1b[27m\n");
+    }
+
+    #[test]
+    fn highlight_keeps_crlf() {
+        assert_eq!(highlight_changes("a\r\n", "b\r\n", None), "\x1b[7mb\x1b[27m\r\n");
+    }
+
+    #[test]
+    fn highlight_ignores_color_codes_when_comparing() {
+        let old = "\x1b[31mred\x1b[0m";
+        let new = "\x1b[31mrex\x1b[0m";
+        assert_eq!(highlight_changes(old, new, None),
+            "\x1b[31mre\x1b[7mx\x1b[0m\x1b[7m\x1b[27m");
+    }
+
+    #[test]
+    fn permanent_highlight_sticks_after_change_reverts() {
+        let mut cells = Vec::new();
+        assert_eq!(highlight_changes("aaa", "aba", Some(&mut cells)), "a\x1b[7mb\x1b[27ma");
+        // Back to the original text: watch -d=permanent keeps the mark.
+        assert_eq!(highlight_changes("aba", "aaa", Some(&mut cells)), "a\x1b[7ma\x1b[27ma");
+        // Without permanent, a revert is just another change; a steady run clears it.
+        assert_eq!(highlight_changes("aaa", "aaa", None), "aaa");
+    }
 
     #[test]
     fn short_line_unchanged() {

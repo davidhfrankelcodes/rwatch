@@ -2,6 +2,19 @@
 
 All notable changes to rwatch are listed here.
 
+## [Unreleased]
+
+### Added
+- **Space and `q` keys, like `watch`.** While waiting for the next run, press
+  Space to run the command again right away, or `q` to quit.
+
+### Changed
+- **`-d/--differences` now highlights changes like `watch`.** Characters that
+  differ from the previous run are shown in reverse video, and nothing is
+  highlighted on the first run. With `-d=permanent`, every position that has
+  changed since the first run stays highlighted. The previous `+`/`-` line
+  markers are still available with `--diff-style=lines`.
+
 ## [0.2.0] - 2026-12-16
 
 This release makes rwatch behave much more like `watch`. Several defaults
