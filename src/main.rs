@@ -124,6 +124,7 @@ fn main() -> Result<()> {
     let cmd_str = cmd_vec.join(" ");
 
     let cwd = env::current_dir()?;
+    let hostname = gethostname::gethostname().to_string_lossy().into_owned();
 
     // Only use terminal-specific features (alternate screen, cursor hide, clear) when stdout
     // is connected to a real TTY. When piped or redirected, emit plain output instead.
@@ -229,14 +230,10 @@ fn main() -> Result<()> {
 
             let mut frame = String::new();
             if !no_title {
-                let mut title = format!("Every {:.1}s: {}    {}", interval_secs, cmd_str, Local::now().format("%Y-%m-%d %H:%M:%S"));
-                // Keep the header to one row on narrow terminals, like watch.
-                if is_tty {
-                    if let Ok((cols, _)) = crossterm::terminal::size() {
-                        title = truncate_visible(&title, cols as usize);
-                    }
-                }
-                frame.push_str(&title);
+                let left = format!("Every {:.1}s: {}", interval_secs, cmd_str);
+                let right = format!("{}: {}", hostname, Local::now().format("%a %b %e %H:%M:%S %Y"));
+                let cols = if is_tty { crossterm::terminal::size().ok().map(|(c, _)| c as usize) } else { None };
+                frame.push_str(&title_line(&left, &right, cols));
                 frame.push_str("\n\n");
             }
 
@@ -565,6 +562,22 @@ fn highlight_changes(old: &str, new: &str, mut sticky: Option<&mut Vec<Vec<bool>
     out
 }
 
+/// The header, like watch's: `left` ("Every 2.0s: cmd") on the left and
+/// `right` ("host: date") against the right edge of a `cols`-wide screen.
+/// The command is cut to make room for `right`; if even `right` doesn't fit,
+/// it's dropped and the header is cut to one row. With no screen width
+/// (output piped), the two parts are just separated by spaces.
+fn title_line(left: &str, right: &str, cols: Option<usize>) -> String {
+    let Some(cols) = cols else { return format!("{}    {}", left, right) };
+    let rw = visible_width(right);
+    if rw + 1 >= cols {
+        return truncate_visible(left, cols);
+    }
+    let left = truncate_visible(left, cols - rw - 1);
+    let pad = cols - visible_width(&left) - rw;
+    format!("{}{}{}", left, " ".repeat(pad), right)
+}
+
 /// Lays out `frame` on a `cols` x `rows` screen. Returns the lines that fit,
 /// each with the number of screen rows it takes once the terminal wraps it.
 /// Lines past the bottom are dropped, and a line that only partly fits is cut
@@ -614,7 +627,7 @@ fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_to_screen, highlight_changes, key_action, truncate_visible, visible_width, Wake};
+    use super::{fit_to_screen, highlight_changes, key_action, title_line, truncate_visible, visible_width, Wake};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent { KeyEvent::new(code, mods) }
@@ -676,6 +689,31 @@ mod tests {
         assert_eq!(highlight_changes("aba", "aaa", Some(&mut cells)), "a\x1b[7ma\x1b[27ma");
         // Without permanent, a revert is just another change; a steady run clears it.
         assert_eq!(highlight_changes("aaa", "aaa", None), "aaa");
+    }
+
+    #[test]
+    fn title_right_part_against_right_edge() {
+        let t = title_line("Every 2.0s: ls", "host: Tue Dec 22 14:03:00 2026", Some(60));
+        assert_eq!(visible_width(&t), 60);
+        assert!(t.starts_with("Every 2.0s: ls "));
+        assert!(t.ends_with(" host: Tue Dec 22 14:03:00 2026"));
+    }
+
+    #[test]
+    fn title_long_command_cut_to_keep_right_part() {
+        let t = title_line(&format!("Every 2.0s: {}", "x".repeat(100)), "host: now", Some(40));
+        assert_eq!(visible_width(&t), 40);
+        assert!(t.ends_with(" host: now"), "got {:?}", t);
+    }
+
+    #[test]
+    fn title_right_part_dropped_when_too_narrow() {
+        assert_eq!(title_line("Every 2.0s: ls", "a-long-hostname: date", Some(10)), "Every 2.0s");
+    }
+
+    #[test]
+    fn title_without_width_uses_spaces() {
+        assert_eq!(title_line("Every 2.0s: ls", "host: now", None), "Every 2.0s: ls    host: now");
     }
 
     #[test]

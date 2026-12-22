@@ -538,7 +538,25 @@ fn test_title_shows_command() {
     );
 }
 
-/// Title line must follow the watch format: "Every <N>s: <cmd>    <timestamp>"
+/// The title shows the hostname before the date, like watch: "<host>: <date>".
+#[test]
+fn test_title_shows_hostname() {
+    let host = gethostname_for_test();
+    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "--", "echo", "host_test"];
+    let (ok, out, err) = run_rwatch(&args);
+    assert!(ok, "stderr: {}", err);
+    let title = out.lines().find(|l| l.starts_with("Every ")).unwrap_or("");
+    assert!(title.contains(&format!("{}: ", host)), "title should show '{}: '; got: {:?}", host, title);
+}
+
+/// The machine's hostname, found the way a user would (`hostname` exists on
+/// Windows, macOS and Linux).
+fn gethostname_for_test() -> String {
+    let out = Command::new("hostname").output().expect("hostname command should exist");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Title line must follow the watch format: "Every <N>s: <cmd>    <host>: <timestamp>"
 #[test]
 fn test_title_format() {
     let args: Vec<&str> = vec!["-n", "1.5", "-q", "1", "--", "echo", "fmt_test"];
