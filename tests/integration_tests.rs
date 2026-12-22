@@ -204,7 +204,7 @@ fn test_basic_echo() {
 
 #[test]
 fn test_diff_flag() {
-    let mut args: Vec<String> = vec!["-d".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
+    let mut args: Vec<String> = vec!["--diff-style=lines".into(), "-d".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("foo"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -216,7 +216,7 @@ fn test_diff_flag() {
 
 #[test]
 fn test_diff_permanent_basic() {
-    let mut args: Vec<String> = vec!["-d=permanent".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
+    let mut args: Vec<String> = vec!["--diff-style=lines".into(), "-d=permanent".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd("bar"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -232,7 +232,7 @@ fn test_diff_permanent_basic() {
 #[test]
 fn test_permanent_diff_first_run_is_base() {
     let text = "perm_diff_sentinel";
-    let mut args: Vec<String> = vec!["-d=permanent".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
+    let mut args: Vec<String> = vec!["--diff-style=lines".into(), "-d=permanent".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(text));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -255,7 +255,7 @@ fn test_permanent_diff_first_run_is_base() {
 #[test]
 fn test_regular_diff_first_run_is_added() {
     let text = "regular_diff_sentinel";
-    let mut args: Vec<String> = vec!["-d".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
+    let mut args: Vec<String> = vec!["--diff-style=lines".into(), "-d".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
     args.extend(echo_cmd(text));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, out, _) = run_rwatch(&args_ref);
@@ -271,6 +271,48 @@ fn test_regular_diff_first_run_is_added() {
         "regular diff: first run should NOT be Same; lines: {:?}",
         frame.lines().collect::<Vec<_>>()
     );
+}
+
+/// Default -d highlights changed characters in reverse video, like watch.
+/// Run 1 prints "x", run 2 prints "x\nx": only the new second line is marked.
+#[test]
+fn test_diff_highlights_changes_in_reverse_video() {
+    let f = counter_file("diff_highlight");
+    let cmd = append_and_show_cmd(&f);
+    let args: Vec<&str> = vec!["-d", "--chgexit", "-n", "0.1", "-t", "--", &cmd];
+    let out = run_rwatch_timeout(&args, Duration::from_secs(10)).expect("-g should exit");
+    let _ = fs::remove_file(&f);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout.matches("\x1b[7m").count(), 1,
+        "exactly the new line should be highlighted; got: {:?}", stdout);
+    // (cmd.exe's echo leaves a trailing space, which is highlighted too.)
+    assert!(stdout.contains("\x1b[7mx\x1b[27m") || stdout.contains("\x1b[7mx \x1b[27m"),
+        "got: {:?}", stdout);
+    assert!(!stdout.lines().any(|l| l.starts_with('+')), "no +/- markers by default: {:?}", stdout);
+}
+
+/// Default -d: the first run and unchanged runs are shown without highlights.
+#[test]
+fn test_diff_highlight_unchanged_output_plain() {
+    let mut args: Vec<String> = vec!["-d".into(), "-q".into(), "2".into(), "-n".into(), "0.1".into(), "-t".into(), "--".into()];
+    args.extend(echo_cmd("steady_hl"));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (ok, out, err) = run_rwatch(&args_ref);
+    assert!(ok, "stderr: {}", err);
+    assert_eq!(out.matches("steady_hl").count(), 3, "should run 3 times: {:?}", out);
+    assert!(!out.contains('\x1b'), "nothing changed, so nothing should be highlighted: {:?}", out);
+}
+
+/// --diff-style=lines on its own turns on diffs, in +/- form.
+#[test]
+fn test_diff_style_lines_implies_diff() {
+    let mut args: Vec<String> = vec!["--diff-style=lines".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "-t".into(), "--".into()];
+    args.extend(echo_cmd("style_implies"));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (ok, out, err) = run_rwatch(&args_ref);
+    assert!(ok, "stderr: {}", err);
+    assert!(has_diff_line(&out, '+', "style_implies"), "got: {:?}", out);
 }
 
 // ── color ────────────────────────────────────────────────────────────────────
@@ -992,7 +1034,7 @@ fn test_watch_interval_env_invalid_falls_back_to_default() {
 fn test_diff_second_run_shows_same_lines() {
     let text = "diff_two_runs_sentinel";
     let mut args: Vec<String> = vec![
-        "-d".into(), "-n".into(), "0.2".into(),
+        "--diff-style=lines".into(), "-d".into(), "-n".into(), "0.2".into(),
         "-q".into(), "1".into(), "-t".into(), "--".into(),
     ];
     args.extend(echo_cmd(text));
@@ -1017,7 +1059,7 @@ fn test_diff_second_run_shows_same_lines() {
 fn test_permanent_diff_stable_across_two_runs() {
     let text = "perm_stable_sentinel";
     let mut args: Vec<String> = vec![
-        "-d=permanent".into(), "-n".into(), "0.2".into(),
+        "--diff-style=lines".into(), "-d=permanent".into(), "-n".into(), "0.2".into(),
         "-q".into(), "1".into(), "-t".into(), "--".into(),
     ];
     args.extend(echo_cmd(text));
@@ -1042,7 +1084,7 @@ fn test_permanent_diff_stable_across_two_runs() {
 fn test_diff_with_chgexit_shows_change() {
     let f = counter_file("diff_chgexit");
     let cmd = append_and_show_cmd(&f);
-    let args: Vec<&str> = vec!["-d", "--chgexit", "-n", "0.1", "-t", "--", &cmd];
+    let args: Vec<&str> = vec!["--diff-style=lines", "-d", "--chgexit", "-n", "0.1", "-t", "--", &cmd];
     let out = run_rwatch_timeout(&args, Duration::from_secs(10))
         .expect("rwatch -d -g should exit once the output changes");
     let runs = run_count(&f);
@@ -1283,7 +1325,7 @@ fn test_powershell_no_title() {
 #[test]
 fn test_powershell_diff_flag() {
     let args: Vec<&str> = vec![
-        "--powershell", "-d", "-q", "1", "-n", "0.1", "--",
+        "--powershell", "--diff-style=lines", "-d", "-q", "1", "-n", "0.1", "--",
         "Write-Output 'ps_diff_val'",
     ];
     let (ok, out, err) = run_rwatch(&args);
@@ -1651,7 +1693,7 @@ fn test_failure_shows_stderr_and_propagates_code() {
 /// With -d, stderr lines are part of the diffed output like any other line.
 #[test]
 fn test_diff_includes_stderr_lines() {
-    let args: Vec<&str> = vec!["-d", "-q", "1", "-n", "0.1", "--", "echo diff_err_line 1>&2"];
+    let args: Vec<&str> = vec!["--diff-style=lines", "-d", "-q", "1", "-n", "0.1", "--", "echo diff_err_line 1>&2"];
     let (ok, out, err) = run_rwatch(&args);
     assert!(ok, "stderr: {}", err);
     let frame = first_frame(&out);

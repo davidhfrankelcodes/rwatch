@@ -4,8 +4,8 @@ A modern, cross-platform Rust alternative to `watch`, with color, diff, and more
 
 ## Features
 - Periodically runs a command and displays its output fullscreen (stdout and stderr together, like `watch`)
-- Marks differences between runs with `+`/`-` (with `-d`/`--differences`)
-- Optionally keeps all changes since first run (`-d=permanent`)
+- Highlights what changed between runs in reverse video, like `watch` (`-d`/`--differences`), or marks changed lines with `+`/`-` (`--diff-style=lines`)
+- Optionally keeps highlighting everything that has changed since the first run (`-d=permanent`)
 - Supports ANSI color output (`-c`/`--color`)
 - Beeps on command failure (`-b`/`--beep`)
 - Exits on error, output change, or unchanged output for N cycles
@@ -21,7 +21,8 @@ rwatch [OPTIONS] -- command [args...]
 ### Common Options
 - `-n, --interval <seconds>`: Set update interval (default: 2, or `$WATCH_INTERVAL`)
 - `-p, --precise`: Keep a steady interval between run starts, even when the command takes a while
-- `-d, --differences[=permanent]`: Mark lines added (`+`) or removed (`-`) since the previous run; with `=permanent`, compare against the first run instead
+- `-d, --differences[=permanent]`: Highlight characters that changed since the previous run in reverse video, like `watch`; with `=permanent`, anything that has changed since the first run stays highlighted
+- `--diff-style <highlight|lines>`: How `-d` shows changes. `lines` marks added (`+`) and removed (`-`) lines instead (with `=permanent`, compared against the first run). Implies `-d`
 - `-c, --color`: Show ANSI color sequences
 - `-b, --beep`: Beep if command exits non-zero
 - `-e, --errexit`: Freeze on error and exit after key press
