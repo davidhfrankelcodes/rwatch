@@ -5,7 +5,7 @@ use crossterm::{
     execute, queue,
     terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
     cursor::{MoveTo, Hide, Show},
-    event::{self, Event, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
 };
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -130,6 +130,8 @@ fn main() -> Result<()> {
     let is_tty = stdout().is_terminal();
 
     let entered_alt = is_tty && execute!(stdout(), EnterAlternateScreen, Hide).is_ok();
+    // Space and q work only when someone is at a terminal to press them.
+    let keys = is_tty && stdin().is_terminal();
 
     // Ctrl+C sends on this channel so the loop can clean up before exiting.
     let (ctrlc_tx, ctrlc_rx) = mpsc::channel::<()>();
@@ -318,9 +320,11 @@ fn main() -> Result<()> {
             } else {
                 interval
             };
-            match ctrlc_rx.recv_timeout(sleep_dur) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            match wait_interval(sleep_dur, &ctrlc_rx, keys)? {
+                Wake::Timeout => {}
+                // Space: run again now; with -p, the schedule restarts from here.
+                Wake::RunNow => next = Instant::now(),
+                Wake::Quit => break,
             }
         }
         Ok(())
@@ -363,6 +367,62 @@ fn wait_for_key() -> std::io::Result<()> {
                 if k.kind != KeyEventKind::Release {
                     return Ok(());
                 }
+            }
+        }
+    })();
+    // Always leave raw mode, even if reading failed.
+    let _ = crossterm::terminal::disable_raw_mode();
+    result
+}
+
+/// What ended the wait between runs.
+#[derive(Debug, PartialEq)]
+enum Wake {
+    /// The interval passed.
+    Timeout,
+    /// Space was pressed: run the command again right away.
+    RunNow,
+    /// q or Ctrl+C: stop watching.
+    Quit,
+}
+
+/// The action for a key pressed between runs, like watch: Space runs the
+/// command now, q quits. Ctrl+C quits too, since raw mode turns it into a key.
+fn key_action(k: &KeyEvent) -> Option<Wake> {
+    // Windows reports key releases too; only a press should count.
+    if k.kind == KeyEventKind::Release { return None; }
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Char('c') | KeyCode::Char('C') if ctrl => Some(Wake::Quit),
+        KeyCode::Char('q') | KeyCode::Char('Q') if !ctrl => Some(Wake::Quit),
+        KeyCode::Char(' ') => Some(Wake::RunNow),
+        _ => None,
+    }
+}
+
+/// Waits `dur` before the next run, ending early on Ctrl+C or, when `keys` is
+/// set, on Space or q. Raw mode is only on during this wait, so Ctrl+C still
+/// interrupts a running command the usual way.
+fn wait_interval(dur: Duration, ctrlc_rx: &mpsc::Receiver<()>, keys: bool) -> std::io::Result<Wake> {
+    if !keys {
+        return Ok(match ctrlc_rx.recv_timeout(dur) {
+            Err(mpsc::RecvTimeoutError::Timeout) => Wake::Timeout,
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => Wake::Quit,
+        });
+    }
+    let deadline = Instant::now() + dur;
+    crossterm::terminal::enable_raw_mode()?;
+    let result: std::io::Result<Wake> = (|| loop {
+        match ctrlc_rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return Ok(Wake::Quit),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Ok(Wake::Timeout); }
+        // Wake at least every 100 ms to notice a Ctrl+C signal.
+        if event::poll(left.min(Duration::from_millis(100)))? {
+            if let Event::Key(k) = event::read()? {
+                if let Some(w) = key_action(&k) { return Ok(w); }
             }
         }
     })();
@@ -554,7 +614,29 @@ fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_to_screen, highlight_changes, truncate_visible, visible_width};
+    use super::{fit_to_screen, highlight_changes, key_action, truncate_visible, visible_width, Wake};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent { KeyEvent::new(code, mods) }
+
+    #[test]
+    fn keys_space_runs_now_q_quits() {
+        assert_eq!(key_action(&press(KeyCode::Char(' '), KeyModifiers::NONE)), Some(Wake::RunNow));
+        assert_eq!(key_action(&press(KeyCode::Char('q'), KeyModifiers::NONE)), Some(Wake::Quit));
+        assert_eq!(key_action(&press(KeyCode::Char('Q'), KeyModifiers::SHIFT)), Some(Wake::Quit));
+        assert_eq!(key_action(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Wake::Quit));
+    }
+
+    #[test]
+    fn keys_others_ignored() {
+        assert_eq!(key_action(&press(KeyCode::Char('x'), KeyModifiers::NONE)), None);
+        assert_eq!(key_action(&press(KeyCode::Char('c'), KeyModifiers::NONE)), None);
+        assert_eq!(key_action(&press(KeyCode::Char('q'), KeyModifiers::CONTROL)), None);
+        assert_eq!(key_action(&press(KeyCode::Enter, KeyModifiers::NONE)), None);
+        let mut release = press(KeyCode::Char('q'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert_eq!(key_action(&release), None, "key releases must not count");
+    }
 
     #[test]
     fn highlight_unchanged_output_has_no_codes() {

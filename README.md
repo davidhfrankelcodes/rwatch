@@ -11,6 +11,7 @@ A modern, cross-platform Rust alternative to `watch`, with color, diff, and more
 - Exits on error, output change, or unchanged output for N cycles
 - Customizable interval (via `-n`, `--interval`, or `WATCH_INTERVAL` env)
 - No-title, no-wrap, and direct exec modes
+- Press Space to run the command right away, or `q` to quit
 
 ## Usage
 
@@ -32,6 +33,13 @@ rwatch [OPTIONS] -- command [args...]
 - `-w, --no-wrap`: Disable line wrapping (long lines are cut at the screen width)
 - `-x, --exec`: Run the command directly instead of through a shell (each argument is passed as-is)
 - `--powershell`: On Windows, run the command with PowerShell instead of `cmd.exe`
+
+### Keys
+
+While rwatch is waiting for the next run:
+
+- `Space`: run the command again right away
+- `q`: quit (Ctrl+C also works)
 
 ### Examples
 
