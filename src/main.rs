@@ -72,7 +72,13 @@ fn main() -> Result<()> {
         .arg(Arg::new("color")
             .short('c').long("color")
             .action(ArgAction::SetTrue)
+            .overrides_with("no_color")
             .help("Interpret ANSI color sequences"))
+        .arg(Arg::new("no_color")
+            .short('C').long("no-color")
+            .action(ArgAction::SetTrue)
+            .overrides_with("color")
+            .help("Don't interpret ANSI color sequences (the default); overrides an earlier -c"))
         .arg(Arg::new("exec")
             .short('x').long("exec")
             .action(ArgAction::SetTrue)
@@ -81,6 +87,14 @@ fn main() -> Result<()> {
             .short('w').long("no-wrap")
             .action(ArgAction::SetTrue)
             .help("Turn off line wrapping; long lines are cut at the screen width"))
+        .arg(Arg::new("no_rerun")
+            .short('r').long("no-rerun")
+            .action(ArgAction::SetTrue)
+            .help("Don't run the command again when the terminal is resized; just redraw its last output"))
+        .arg(Arg::new("shotsdir")
+            .short('s').long("shotsdir")
+            .value_name("dir")
+            .help("Directory to save screenshots (taken with the s key) into; default: the current directory"))
         .arg(Arg::new("powershell")
             .long("powershell")
             .action(ArgAction::SetTrue)
@@ -90,21 +104,33 @@ fn main() -> Result<()> {
             .required(true)
             .trailing_var_arg(true)
             .num_args(1..))
-        .get_matches();
+        .try_get_matches()
+        .unwrap_or_else(|e| {
+            // Like watch: --help and --version exit 0, usage errors exit 1.
+            if e.use_stderr() {
+                let _ = e.print();
+                std::process::exit(1);
+            }
+            e.exit()
+        });
 
     // Asking for a diff style also turns diffs on.
     let style_given = matches.value_source("diff_style") == Some(ValueSource::CommandLine);
     let diff_flag = matches.contains_id("differences") || style_given;
     let diff_lines = matches.get_one::<String>("diff_style").is_some_and(|s| s == "lines");
     let perm_flag = matches.get_one::<String>("differences").map(|v| v == "permanent").unwrap_or(false);
-    let interval_secs: f64 = if let Some(ValueSource::CommandLine) = matches.value_source("interval") {
-        matches.get_one::<String>("interval").unwrap().parse()?
-    } else if let Ok(env_val) = env::var("WATCH_INTERVAL") {
-        env_val.parse().unwrap_or(2.0)
-    } else {
-        2.0
-    };
-    let interval = Duration::from_secs_f64(interval_secs.max(0.1));
+    // Like watch: WATCH_INTERVAL must be valid if set, and -n overrides it.
+    let mut interval_secs = 2.0;
+    if let Ok(env_val) = env::var("WATCH_INTERVAL") {
+        interval_secs = parse_interval(&env_val)
+            .ok_or_else(|| anyhow::anyhow!("could not parse interval from WATCH_INTERVAL: '{}'", env_val))?;
+    }
+    if let Some(ValueSource::CommandLine) = matches.value_source("interval") {
+        let arg = matches.get_one::<String>("interval").unwrap();
+        interval_secs = parse_interval(arg)
+            .ok_or_else(|| anyhow::anyhow!("failed to parse interval: '{}'", arg))?;
+    }
+    let interval = Duration::from_secs_f64(interval_secs);
     let precise = matches.get_flag("precise");
     let no_title = matches.get_flag("no_title");
     let beep = matches.get_flag("beep");
@@ -114,6 +140,8 @@ fn main() -> Result<()> {
     let color = matches.get_flag("color");
     let exec_flag = matches.get_flag("exec");
     let no_wrap = matches.get_flag("no_wrap");
+    let no_rerun = matches.get_flag("no_rerun");
+    let shotsdir = matches.get_one::<String>("shotsdir").map(std::path::PathBuf::from);
     // Only used on Windows; the flag is still parsed on all platforms for consistent help text.
     #[cfg_attr(not(windows), allow(unused_variables))]
     let powershell_flag = matches.get_flag("powershell");
@@ -147,13 +175,17 @@ fn main() -> Result<()> {
     let mut equal_count = 0u32;
     let mut next = Instant::now();
     let ansi_regex = Regex::new(r"\x1b\[.*?[@-~]").unwrap();
-    // loop always runs at least once; 0 is overwritten before being read
-    #[allow(unused_assignments)]
-    let mut last_status = 0i32;
+    // Like watch, rwatch exits 0 however it stops, except with -e, where it
+    // exits with the failing command's status.
+    let mut exit_code = 0i32;
+    // What's on screen, so -r can lay it out again after a resize.
+    let mut last_title: Option<Header> = None;
+    let mut last_body = String::new();
+    let mut drawn_size: Option<(u16, u16)> = None;
 
     // IIFE so that `?` errors still reach the cleanup below.
     let loop_result: Result<()> = (|| {
-        loop {
+        'watch: loop {
             next += interval;
 
             // Check for Ctrl+C that arrived before or during the previous sleep.
@@ -162,7 +194,8 @@ fn main() -> Result<()> {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
 
-            let cmd = if exec_flag {
+            let run_size = if is_tty { crossterm::terminal::size().ok() } else { None };
+            let mut cmd = if exec_flag {
                 // Pass the arguments straight through, so ones containing spaces
                 // survive. A single argument (e.g. -x -- "ls -l") is still split
                 // into words, as before.
@@ -203,12 +236,18 @@ fn main() -> Result<()> {
                 c
             };
 
-            let (status, raw_output) = run_combined(cmd, &cwd)
-                .map_err(|e| anyhow::anyhow!("Execution failed: {}", e))?;
-            let status_code = status.code().unwrap_or(1);
-            last_status = status_code;
+            // Like watch, tell the command the screen size, so programs that
+            // fit their output to the terminal (e.g. ls) do so here too.
+            if let Some((cols, rows)) = run_size {
+                cmd.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
+            }
+            let started = Instant::now();
+            let (status_code, raw_output) = run_combined(cmd, &cwd)
+                .map_err(|e| anyhow::Error::new(ExecError(e.to_string())))?;
+            let took = started.elapsed();
+            let failed = status_code != 0;
 
-            if beep && !status.success() {
+            if beep && failed {
                 write!(stdout(), "\x07")?; stdout().flush()?;
             }
 
@@ -228,14 +267,13 @@ fn main() -> Result<()> {
                 }
             }
 
+            let title = (!no_title).then(|| Header {
+                every: format!("Every {:.1}s: ", interval_secs),
+                command: cmd_str.clone(),
+                host_time: format!("{}: {}", hostname, Local::now().format("%a %b %e %H:%M:%S %Y")),
+                result: run_result(took, status_code),
+            });
             let mut frame = String::new();
-            if !no_title {
-                let left = format!("Every {:.1}s: {}", interval_secs, cmd_str);
-                let right = format!("{}: {}", hostname, Local::now().format("%a %b %e %H:%M:%S %Y"));
-                let cols = if is_tty { crossterm::terminal::size().ok().map(|(c, _)| c as usize) } else { None };
-                frame.push_str(&title_line(&left, &right, cols));
-                frame.push_str("\n\n");
-            }
 
             if perm_flag && base.is_none() {
                 base = Some(stdout_str.clone());
@@ -263,26 +301,12 @@ fn main() -> Result<()> {
                 frame.push_str(&stdout_str);
             }
 
-            // Redraw in place rather than blanking the whole screen first, which
-            // causes a visible flash. Everything is queued and flushed at once.
-            if is_tty {
-                let mut out = stdout();
-                match crossterm::terminal::size() {
-                    Ok((cols, rows)) if cols > 0 && rows > 0 => {
-                        draw_frame(&mut out, &frame, cols, rows)?;
-                    }
-                    _ => {
-                        // Size unknown: best effort, as before.
-                        queue!(out, MoveTo(0, 0))?;
-                        write!(out, "{}", frame)?;
-                        queue!(out, Clear(ClearType::FromCursorDown))?;
-                    }
-                }
-                out.flush()?;
-            } else {
-                write!(stdout(), "{}", frame)?;
-                stdout().flush()?;
-            }
+            show_frame(&compose_frame(title.as_ref(), &frame, no_wrap, is_tty), is_tty)?;
+            last_title = title;
+            last_body = frame;
+            // The size when this run started: a resize since then, even during
+            // the run, makes it out of date.
+            drawn_size = run_size;
 
             if let Some(cycles) = equexit {
                 if prev.as_deref() == Some(stdout_str.as_str()) {
@@ -291,7 +315,8 @@ fn main() -> Result<()> {
                 } else { equal_count = 0; }
             }
             if chgexit && prev.as_deref().is_some_and(|p| p != stdout_str) { break; }
-            if errexit && !status.success() {
+            if errexit && failed {
+                exit_code = status_code;
                 // Freeze the last output and wait for a key, like watch -e.
                 // Without a terminal there's no one to press a key: just exit.
                 if is_tty && stdin().is_terminal() {
@@ -317,11 +342,38 @@ fn main() -> Result<()> {
             } else {
                 interval
             };
-            match wait_interval(sleep_dur, &ctrlc_rx, keys)? {
-                Wake::Timeout => {}
-                // Space: run again now; with -p, the schedule restarts from here.
-                Wake::RunNow => next = Instant::now(),
-                Wake::Quit => break,
+            let deadline = Instant::now() + sleep_dur;
+            let mut shot_taken = false;
+            loop {
+                match wait_until(deadline, &ctrlc_rx, keys, drawn_size)? {
+                    Wake::Timeout => {}
+                    // Space, or a resize (like watch, unless -r): run again now.
+                    // With -p, the schedule restarts from here.
+                    Wake::RunNow => next = Instant::now(),
+                    Wake::Resized if !no_rerun => next = Instant::now(),
+                    // -r: just lay the last output out again at the new size.
+                    Wake::Resized => {
+                        show_frame(&compose_frame(last_title.as_ref(), &last_body, no_wrap, is_tty), is_tty)?;
+                        drawn_size = crossterm::terminal::size().ok();
+                        continue;
+                    }
+                    // Like watch, at most one screenshot per wait.
+                    Wake::Screenshot if !shot_taken => {
+                        shot_taken = true;
+                        if let Ok((cols, rows)) = crossterm::terminal::size() {
+                            let header_rows = if last_title.is_some() { 2 } else { 0 };
+                            let body = compose_frame(None, &last_body, no_wrap, is_tty);
+                            let text = screenshot_text(&body, cols as usize, (rows as usize).saturating_sub(header_rows));
+                            let dir = shotsdir.as_deref().unwrap_or(Path::new(""));
+                            save_screenshot(dir, &text, Local::now())
+                                .map_err(|e| anyhow::anyhow!("screenshot in '{}': {}", dir.display(), e))?;
+                        }
+                        continue;
+                    }
+                    Wake::Screenshot => continue,
+                    Wake::Quit => break 'watch,
+                }
+                break;
             }
         }
         Ok(())
@@ -341,12 +393,42 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
+    if let Err(e) = &loop_result {
+        // Like watch: problems running the command (not its exit status) exit 2.
+        if let Some(ExecError(msg)) = e.downcast_ref::<ExecError>() {
+            eprintln!("rwatch: unable to run the command: {}", msg);
+            std::process::exit(2);
+        }
+    }
     loop_result?;
 
-    if last_status != 0 {
-        std::process::exit(last_status);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
     Ok(())
+}
+
+/// A failure to run the command at all (e.g. creating the pipe), as opposed
+/// to the command itself failing.
+#[derive(Debug)]
+struct ExecError(String);
+
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for ExecError {}
+
+/// The exit status to report for the command, like a shell would: its exit
+/// code, or 128 + the signal number if a signal killed it.
+fn status_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() { return code; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() { return 128 + sig; }
+    }
+    1
 }
 
 /// Blocks until a key is pressed. Raw mode is on while waiting, so any key
@@ -381,10 +463,15 @@ enum Wake {
     RunNow,
     /// q or Ctrl+C: stop watching.
     Quit,
+    /// The terminal was resized.
+    Resized,
+    /// s was pressed: save a screenshot.
+    Screenshot,
 }
 
 /// The action for a key pressed between runs, like watch: Space runs the
-/// command now, q quits. Ctrl+C quits too, since raw mode turns it into a key.
+/// command now, q quits, s saves a screenshot. Ctrl+C quits too, since raw
+/// mode turns it into a key.
 fn key_action(k: &KeyEvent) -> Option<Wake> {
     // Windows reports key releases too; only a press should count.
     if k.kind == KeyEventKind::Release { return None; }
@@ -393,26 +480,45 @@ fn key_action(k: &KeyEvent) -> Option<Wake> {
         KeyCode::Char('c') | KeyCode::Char('C') if ctrl => Some(Wake::Quit),
         KeyCode::Char('q') | KeyCode::Char('Q') if !ctrl => Some(Wake::Quit),
         KeyCode::Char(' ') => Some(Wake::RunNow),
+        KeyCode::Char('s') if !ctrl => Some(Wake::Screenshot),
         _ => None,
     }
 }
 
-/// Waits `dur` before the next run, ending early on Ctrl+C or, when `keys` is
-/// set, on Space or q. Raw mode is only on during this wait, so Ctrl+C still
-/// interrupts a running command the usual way.
-fn wait_interval(dur: Duration, ctrlc_rx: &mpsc::Receiver<()>, keys: bool) -> std::io::Result<Wake> {
+/// Waits until `deadline` before the next run, ending early on Ctrl+C or, when
+/// `keys` is set, on Space, q or a terminal resize. Raw mode is only on during
+/// this wait, so Ctrl+C still interrupts a running command the usual way.
+///
+/// A resize is detected by comparing the terminal size with `drawn`, the size
+/// the screen is laid out for, rather than from resize events: that also
+/// catches resizes while the command ran (the Windows console only reports
+/// them in raw mode), and ignores the event Windows sends at startup.
+fn wait_until(deadline: Instant, ctrlc_rx: &mpsc::Receiver<()>, keys: bool, drawn: Option<(u16, u16)>) -> std::io::Result<Wake> {
     if !keys {
+        let dur = deadline.saturating_duration_since(Instant::now());
         return Ok(match ctrlc_rx.recv_timeout(dur) {
             Err(mpsc::RecvTimeoutError::Timeout) => Wake::Timeout,
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => Wake::Quit,
         });
     }
-    let deadline = Instant::now() + dur;
+    // Dragging a window edge changes the size many times: report a new size
+    // only once it has held for a moment.
+    const RESIZE_SETTLE: Duration = Duration::from_millis(100);
+    let mut pending: Option<((u16, u16), Instant)> = None;
     crossterm::terminal::enable_raw_mode()?;
     let result: std::io::Result<Wake> = (|| loop {
         match ctrlc_rx.try_recv() {
             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return Ok(Wake::Quit),
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if let (Some(drawn), Ok(size)) = (drawn, crossterm::terminal::size()) {
+            match pending {
+                _ if size == drawn => pending = None,
+                Some((s, since)) if s == size => {
+                    if since.elapsed() >= RESIZE_SETTLE { return Ok(Wake::Resized); }
+                }
+                _ => pending = Some((size, Instant::now())),
+            }
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() { return Ok(Wake::Timeout); }
@@ -431,21 +537,31 @@ fn wait_interval(dur: Duration, ctrlc_rx: &mpsc::Receiver<()>, keys: bool) -> st
 /// Runs `cmd` in `cwd` with its stdout and stderr sent to the same pipe, so
 /// error messages show up interleaved with normal output in the order they were
 /// written, like watch. Stdin is closed so the command can't block on input.
-fn run_combined(mut cmd: ProcCommand, cwd: &Path) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+///
+/// Returns the exit status (see `status_code`) and the output. If the program
+/// can't be started (e.g. `-x` with a missing program), that counts as the
+/// command failing with status 127 and the reason as its output, like watch.
+fn run_combined(mut cmd: ProcCommand, cwd: &Path) -> std::io::Result<(i32, Vec<u8>)> {
     let (mut reader, writer) = std::io::pipe()?;
     let writer_err = writer.try_clone()?;
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(writer)
         .stderr(writer_err);
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let msg = format!("{}: {}\n", cmd.get_program().to_string_lossy(), e);
+            return Ok((127, msg.into_bytes()));
+        }
+    };
     // `cmd` still holds the write ends; drop them so reading stops at EOF
     // once the child (and anything it started) closes its copies.
     drop(cmd);
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf)?;
     let status = child.wait()?;
-    Ok((status, buf))
+    Ok((status_code(status), buf))
 }
 
 /// Splits a line into pieces: ANSI CSI escape sequences (which take no screen
@@ -562,20 +678,183 @@ fn highlight_changes(old: &str, new: &str, mut sticky: Option<&mut Vec<Vec<bool>
     out
 }
 
-/// The header, like watch's: `left` ("Every 2.0s: cmd") on the left and
-/// `right` ("host: date") against the right edge of a `cols`-wide screen.
-/// The command is cut to make room for `right`; if even `right` doesn't fit,
-/// it's dropped and the header is cut to one row. With no screen width
-/// (output piped), the two parts are just separated by spaces.
-fn title_line(left: &str, right: &str, cols: Option<usize>) -> String {
-    let Some(cols) = cols else { return format!("{}    {}", left, right) };
-    let rw = visible_width(right);
-    if rw + 1 >= cols {
-        return truncate_visible(left, cols);
+/// Parses an interval in seconds like watch: either '.' or ',' works as the
+/// decimal point, and values are kept between 0.1 s and 31 days.
+fn parse_interval(s: &str) -> Option<f64> {
+    const MAX: f64 = 31.0 * 24.0 * 60.0 * 60.0;
+    let v: f64 = s.trim().replace(',', ".").parse().ok()?;
+    if v.is_nan() { return None; }
+    Some(v.clamp(0.1, MAX))
+}
+
+/// The two header lines, like watch's:
+///
+/// ```text
+/// Every 2.0s: make test                    host: Tue Dec 22 14:03:00 2026
+///                                                          in 1.234s (0)
+/// ```
+struct Header {
+    /// "Every 2.0s: "
+    every: String,
+    command: String,
+    /// "host: date"
+    host_time: String,
+    /// "in 1.234s (0)": how long the run took, and its exit status.
+    result: String,
+}
+
+/// The full screen: the two header lines (if any), then `body`. On a
+/// terminal, the header is fitted to the current width and, with -w, long
+/// lines of `body` are cut at it.
+fn compose_frame(title: Option<&Header>, body: &str, no_wrap: bool, is_tty: bool) -> String {
+    let cols = if is_tty { crossterm::terminal::size().ok().map(|(c, _)| c as usize) } else { None };
+    let mut frame = String::new();
+    if let Some(h) = title {
+        frame.push_str(&title_line(&h.every, &h.command, &h.host_time, cols));
+        frame.push('\n');
+        frame.push_str(&right_align(&h.result, cols));
+        frame.push('\n');
     }
-    let left = truncate_visible(left, cols - rw - 1);
+    match cols {
+        Some(cols) if no_wrap => {
+            for line in body.split_inclusive('\n') {
+                let (text, ending) = match line.strip_suffix('\n') {
+                    Some(t) => (t.strip_suffix('\r').unwrap_or(t), "\n"),
+                    None => (line, ""),
+                };
+                frame.push_str(&truncate_visible(text, cols));
+                frame.push_str(ending);
+            }
+        }
+        _ => frame.push_str(body),
+    }
+    frame
+}
+
+/// Shows `frame`: on a terminal, redrawn in place rather than blanking the
+/// whole screen first, which causes a visible flash; otherwise printed.
+fn show_frame(frame: &str, is_tty: bool) -> std::io::Result<()> {
+    let mut out = stdout();
+    if is_tty {
+        match crossterm::terminal::size() {
+            Ok((cols, rows)) if cols > 0 && rows > 0 => draw_frame(&mut out, frame, cols, rows)?,
+            _ => {
+                // Size unknown: best effort.
+                queue!(out, MoveTo(0, 0))?;
+                write!(out, "{}", frame)?;
+                queue!(out, Clear(ClearType::FromCursorDown))?;
+            }
+        }
+    } else {
+        write!(out, "{}", frame)?;
+    }
+    out.flush()
+}
+
+/// The text of a screenshot, like watch's: the output area of a `cols` x
+/// `rows` screen, one line per screen row (long lines split where the terminal
+/// wraps them), without colors or highlighting.
+fn screenshot_text(body: &str, cols: usize, rows: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for (line, _) in fit_to_screen(body, cols.max(1), rows) {
+        let mut row = String::new();
+        let mut col = 0;
+        for (p, is_escape) in pieces(&line) {
+            if is_escape { continue; }
+            let c = p.chars().next().unwrap();
+            let w = char_width(c, col);
+            if col + w > cols && col > 0 {
+                out.push_str(row.trim_end());
+                out.push('\n');
+                used += 1;
+                row.clear();
+                col = 0;
+            }
+            if c == '\t' {
+                row.push_str(&" ".repeat(char_width(c, col)));
+            } else {
+                row.push(c);
+            }
+            col += char_width(c, col);
+        }
+        if used >= rows { break; }
+        out.push_str(row.trim_end());
+        out.push('\n');
+        used += 1;
+    }
+    out
+}
+
+/// Saves `text` as `watch_YYYYmmdd-HHMMSS` in `dir` (empty: the current
+/// directory), like watch. Another screenshot in the same second gets a
+/// `-000`, `-001`, ... suffix. Never overwrites an existing file.
+fn save_screenshot(dir: &Path, text: &str, now: chrono::DateTime<Local>) -> std::io::Result<std::path::PathBuf> {
+    let base = format!("watch_{}", now.format("%Y%m%d-%H%M%S"));
+    let names = std::iter::once(base.clone()).chain((0..1000).map(|n| format!("{}-{:03}", base, n)));
+    for name in names {
+        let path = dir.join(&name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many screenshots this second"))
+}
+
+/// The first header line, laid out by watch's rules on a `cols`-wide screen:
+/// `right` ("host: date") against the right edge, and `every` ("Every 2.0s: ")
+/// then `command` on the left. The command is cut and ends in an ellipsis
+/// if it doesn't fit with a space before `right`, and left out if not even
+/// that fits; `every` is left out if it doesn't fit either. If `right`
+/// doesn't fit, the line is empty. With no screen width (output piped),
+/// the parts are just separated by spaces.
+fn title_line(every: &str, command: &str, right: &str, cols: Option<usize>) -> String {
+    let Some(cols) = cols else { return format!("{}{}    {}", every, command, right) };
+    let rw = visible_width(right);
+    if cols < rw { return String::new(); }
+    let ew = visible_width(every);
+    let mut left = String::new();
+    if cols >= ew + rw {
+        let avail = cols - ew - rw;
+        left.push_str(every);
+        if avail > visible_width(command) {
+            left.push_str(command);
+        } else if avail > 1 {
+            // Leave room for the ellipsis and the space before `right`.
+            left.push_str(&truncate_visible(command, avail - 2));
+            left.push('\u{2026}');
+        }
+    }
     let pad = cols - visible_width(&left) - rw;
     format!("{}{}{}", left, " ".repeat(pad), right)
+}
+
+/// `s` against the right edge of a `cols`-wide screen, or nothing if it
+/// doesn't fit, like watch's second header line. Unaligned when piped.
+fn right_align(s: &str, cols: Option<usize>) -> String {
+    let w = visible_width(s);
+    match cols {
+        None => s.to_string(),
+        Some(cols) if cols >= w => format!("{}{}", " ".repeat(cols - w), s),
+        Some(_) => String::new(),
+    }
+}
+
+/// watch's summary of a run for the second header line: "in 1.234s (0)",
+/// with "<0.001s" and ">1 day" at the extremes.
+fn run_result(took: Duration, code: i32) -> String {
+    if took > Duration::from_secs(24 * 60 * 60) {
+        format!("in >1 day ({})", code)
+    } else if took < Duration::from_millis(1) {
+        format!("in <0.001s ({})", code)
+    } else {
+        format!("in {:.3}s ({})", took.as_secs_f64(), code)
+    }
 }
 
 /// Lays out `frame` on a `cols` x `rows` screen. Returns the lines that fit,
@@ -627,8 +906,9 @@ fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_to_screen, highlight_changes, key_action, title_line, truncate_visible, visible_width, Wake};
+    use super::{fit_to_screen, parse_interval, right_align, run_result, highlight_changes, key_action, save_screenshot, screenshot_text, title_line, truncate_visible, visible_width, Wake};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use std::time::Duration;
 
     fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent { KeyEvent::new(code, mods) }
 
@@ -638,6 +918,57 @@ mod tests {
         assert_eq!(key_action(&press(KeyCode::Char('q'), KeyModifiers::NONE)), Some(Wake::Quit));
         assert_eq!(key_action(&press(KeyCode::Char('Q'), KeyModifiers::SHIFT)), Some(Wake::Quit));
         assert_eq!(key_action(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Wake::Quit));
+    }
+
+    #[test]
+    fn interval_parsing_like_watch() {
+        assert_eq!(parse_interval("1.5"), Some(1.5));
+        assert_eq!(parse_interval("1,5"), Some(1.5));
+        assert_eq!(parse_interval(" 2 "), Some(2.0));
+        assert_eq!(parse_interval("0"), Some(0.1));
+        assert_eq!(parse_interval("-3"), Some(0.1));
+        assert_eq!(parse_interval("99999999"), Some(2678400.0));
+        assert_eq!(parse_interval("inf"), Some(2678400.0));
+        assert_eq!(parse_interval("NaN"), None);
+        assert_eq!(parse_interval("abc"), None);
+        assert_eq!(parse_interval(""), None);
+    }
+
+    #[test]
+    fn keys_s_takes_screenshot() {
+        assert_eq!(key_action(&press(KeyCode::Char('s'), KeyModifiers::NONE)), Some(Wake::Screenshot));
+        assert_eq!(key_action(&press(KeyCode::Char('s'), KeyModifiers::CONTROL)), None);
+    }
+
+    #[test]
+    fn screenshot_text_is_plain_screen_rows() {
+        // Highlighting is dropped; a long line becomes one row per screen row.
+        let body = "a\x1b[7mb\x1b[27mc\n0123456789AB\n";
+        assert_eq!(screenshot_text(body, 10, 24), "abc\n0123456789\nAB\n");
+    }
+
+    #[test]
+    fn screenshot_text_only_what_fits() {
+        let body: String = (1..=10).map(|i| format!("line{}\n", i)).collect();
+        assert_eq!(screenshot_text(&body, 80, 3), "line1\nline2\nline3\n");
+    }
+
+    #[test]
+    fn screenshot_files_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("rwatch_shots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = chrono::Local::now();
+        let a = save_screenshot(&dir, "one\n", now).unwrap();
+        let b = save_screenshot(&dir, "two\n", now).unwrap();
+        let c = save_screenshot(&dir, "three\n", now).unwrap();
+        let name = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let base = format!("watch_{}", now.format("%Y%m%d-%H%M%S"));
+        assert_eq!(name(&a), base);
+        assert_eq!(name(&b), format!("{}-000", base));
+        assert_eq!(name(&c), format!("{}-001", base));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -691,29 +1022,55 @@ mod tests {
         assert_eq!(highlight_changes("aaa", "aaa", None), "aaa");
     }
 
+    const HT: &str = "host: Tue Dec 22 14:03:00 2026"; // 30 columns
+
     #[test]
     fn title_right_part_against_right_edge() {
-        let t = title_line("Every 2.0s: ls", "host: Tue Dec 22 14:03:00 2026", Some(60));
+        let t = title_line("Every 2.0s: ", "ls", HT, Some(60));
         assert_eq!(visible_width(&t), 60);
         assert!(t.starts_with("Every 2.0s: ls "));
-        assert!(t.ends_with(" host: Tue Dec 22 14:03:00 2026"));
+        assert!(t.ends_with(HT));
     }
 
     #[test]
-    fn title_long_command_cut_to_keep_right_part() {
-        let t = title_line(&format!("Every 2.0s: {}", "x".repeat(100)), "host: now", Some(40));
-        assert_eq!(visible_width(&t), 40);
-        assert!(t.ends_with(" host: now"), "got {:?}", t);
+    fn title_long_command_ends_in_ellipsis() {
+        let t = title_line("Every 2.0s: ", &"x".repeat(100), HT, Some(60));
+        // 60 - 12 - 30 = 18 columns: 16 of the command, the ellipsis, a space.
+        assert_eq!(t, format!("Every 2.0s: {}\u{2026} {}", "x".repeat(16), HT));
     }
 
     #[test]
-    fn title_right_part_dropped_when_too_narrow() {
-        assert_eq!(title_line("Every 2.0s: ls", "a-long-hostname: date", Some(10)), "Every 2.0s");
+    fn title_command_needs_a_space_before_right_part() {
+        // Exactly as wide as the room left: no space, so it's cut instead.
+        let t = title_line("Every 2.0s: ", "abcdef", HT, Some(12 + 6 + 30));
+        assert_eq!(t, format!("Every 2.0s: abcd\u{2026} {}", HT));
+        let t = title_line("Every 2.0s: ", "abcdef", HT, Some(12 + 7 + 30));
+        assert_eq!(t, format!("Every 2.0s: abcdef {}", HT));
+    }
+
+    #[test]
+    fn title_narrow_screens() {
+        // Room for "Every" but not for any of the command.
+        assert_eq!(title_line("Every 2.0s: ", "ls", HT, Some(43)), format!("Every 2.0s:  {}", HT));
+        // No room for "Every": just the right part.
+        assert_eq!(title_line("Every 2.0s: ", "ls", HT, Some(35)), format!("{}{}", " ".repeat(5), HT));
+        // Not even the right part fits: nothing.
+        assert_eq!(title_line("Every 2.0s: ", "ls", HT, Some(20)), "");
     }
 
     #[test]
     fn title_without_width_uses_spaces() {
-        assert_eq!(title_line("Every 2.0s: ls", "host: now", None), "Every 2.0s: ls    host: now");
+        assert_eq!(title_line("Every 2.0s: ", "ls", "host: now", None), "Every 2.0s: ls    host: now");
+    }
+
+    #[test]
+    fn second_header_line() {
+        assert_eq!(run_result(Duration::from_millis(1234), 0), "in 1.234s (0)");
+        assert_eq!(run_result(Duration::from_micros(10), 3), "in <0.001s (3)");
+        assert_eq!(run_result(Duration::from_secs(90_000), 1), "in >1 day (1)");
+        assert_eq!(right_align("in 1.234s (0)", Some(20)), "       in 1.234s (0)");
+        assert_eq!(right_align("in 1.234s (0)", Some(5)), "");
+        assert_eq!(right_align("in 1.234s (0)", None), "in 1.234s (0)");
     }
 
     #[test]

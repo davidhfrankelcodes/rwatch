@@ -37,6 +37,20 @@ fn run_rwatch_timeout(args: &[&str], limit: Duration) -> Option<Output> {
     }
 }
 
+/// Runs rwatch for `dur`, stops it, and returns what it printed so far.
+fn run_rwatch_for(args: &[&str], dur: Duration) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rwatch"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rwatch");
+    std::thread::sleep(dur);
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("wait_with_output failed");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// A fresh temp-file path, unique per test and process, used to count how many
 /// times rwatch ran the watched command (each run appends one line).
 fn counter_file(tag: &str) -> PathBuf {
@@ -357,6 +371,21 @@ fn test_no_color_strips_ansi() {
     }
 }
 
+/// -C/--no-color turns colors off; whichever of -c and -C comes last wins.
+#[test]
+fn test_no_color_flag_overrides_color() {
+    let red = "[31mred[0m";
+    for (flags, colored) in [(vec!["-c", "-C"], false), (vec!["-C", "-c"], true), (vec!["--no-color"], false)] {
+        let mut args: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        args.extend(["-q", "1", "-n", "0.1", "-t", "--"].map(String::from));
+        args.extend(echo_cmd(red));
+        let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let (ok, out, err) = run_rwatch(&args_ref);
+        assert!(ok, "{:?}: stderr: {}", flags, err);
+        assert_eq!(out.contains("[31m"), colored, "{:?}: got {:?}", flags, out);
+    }
+}
+
 // ── exit conditions ───────────────────────────────────────────────────────────
 
 /// -g exits as soon as the output differs from the previous run: the command's
@@ -424,10 +453,38 @@ fn test_exit_code_zero_on_success() {
     assert!(ok, "successful command should exit 0; stderr: {}", err);
 }
 
-/// A failing command should cause rwatch to exit non-zero.
+/// Like watch, rwatch exits 0 when it stops, even if the command failed;
+/// only -e passes the command's exit status on.
+#[test]
+fn test_failing_command_exits_zero_without_errexit() {
+    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
+    args.extend(exit_cmd(3));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run_rwatch_timeout(&args_ref, Duration::from_secs(10)).expect("rwatch should exit");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// --exec with a missing program keeps watching instead of stopping, like watch.
+#[test]
+fn test_exec_missing_program_keeps_watching() {
+    let args: Vec<&str> = vec!["-x", "-n", "0.1", "--", "no_such_program_rwatch_xyz"];
+    assert!(run_rwatch_timeout(&args, Duration::from_millis(1000)).is_none(),
+        "a missing program should not stop rwatch");
+}
+
+/// Usage errors exit 1, like watch (clap's default would be 2).
+#[test]
+fn test_usage_error_exits_1() {
+    let out = run_rwatch_timeout(&["--no-such-flag", "--", "echo", "x"], Duration::from_secs(10))
+        .expect("a usage error should exit");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("error"));
+}
+
+/// With -e, a failing command makes rwatch exit non-zero.
 #[test]
 fn test_exit_code_nonzero_on_failure() {
-    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-e".into(), "--".into()];
     args.extend(exit_cmd(1));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let (ok, _, _) = run_rwatch(&args_ref);
@@ -444,10 +501,10 @@ fn test_equexit_success_exits_zero() {
     assert!(ok, "equexit with successful command should exit 0; stderr: {}", err);
 }
 
-/// rwatch should propagate the exact exit code of the watched command.
+/// With -e, rwatch exits with the exact exit code of the watched command.
 #[test]
 fn test_exit_code_42_propagated() {
-    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-e".into(), "--".into()];
     args.extend(exit_cmd(42));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let output = Command::new(env!("CARGO_BIN_EXE_rwatch"))
@@ -547,6 +604,21 @@ fn test_title_shows_hostname() {
     assert!(ok, "stderr: {}", err);
     let title = out.lines().find(|l| l.starts_with("Every ")).unwrap_or("");
     assert!(title.contains(&format!("{}: ", host)), "title should show '{}: '; got: {:?}", host, title);
+}
+
+/// The second header line shows how long the run took and its exit status,
+/// like watch: "in 0.012s (0)".
+#[test]
+fn test_header_second_line_shows_time_and_status() {
+    for (code, want) in [(0, "(0)"), (3, "(3)")] {
+        let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
+        args.extend(exit_cmd(code));
+        let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let (_, out, err) = run_rwatch(&args_ref);
+        let second = out.lines().nth(1).unwrap_or("");
+        assert!(second.starts_with("in ") && second.ends_with(want),
+            "exit {}: expected 'in <time>s {}', got {:?}; stderr: {}", code, want, second, err);
+    }
 }
 
 /// The machine's hostname, found the way a user would (`hostname` exists on
@@ -787,8 +859,9 @@ fn test_empty_stdout_no_crash() {
 /// The subprocess must inherit rwatch's working directory, not some arbitrary default.
 #[test]
 fn test_working_directory_inherited() {
-    let expected = env::current_dir().unwrap();
-    let expected_str = expected.to_string_lossy().to_lowercase();
+    // Compare resolved paths: the same directory can be spelled differently,
+    // e.g. /var/... vs /private/var/... on macOS, where /var is a symlink.
+    let expected = fs::canonicalize(env::current_dir().unwrap()).unwrap();
 
     // `cd` (Windows cmd) and `pwd` (sh) both print the current directory.
     #[cfg(windows)]
@@ -800,9 +873,9 @@ fn test_working_directory_inherited() {
     let clean = strip_terminal_codes(&out);
     assert!(ok, "dir command failed; stderr: {}", err);
     assert!(
-        clean.to_lowercase().contains(&expected_str),
+        clean.lines().any(|l| fs::canonicalize(l.trim()).is_ok_and(|p| p == expected)),
         "expected working dir {:?} in output; got:\n{}",
-        expected_str, clean
+        expected, clean
     );
 }
 
@@ -820,7 +893,7 @@ fn test_powershell_flag() {
 #[cfg(windows)]
 #[test]
 fn test_powershell_exit_code() {
-    let args: Vec<&str> = vec!["--powershell", "--equexit", "1", "--", "exit 42"];
+    let args: Vec<&str> = vec!["--powershell", "-e", "--", "exit 42"];
     let output = Command::new(env!("CARGO_BIN_EXE_rwatch"))
         .args(&args)
         .output()
@@ -1027,19 +1100,39 @@ fn test_title_shows_default_two_second_interval() {
     );
 }
 
-/// WATCH_INTERVAL set to a non-numeric value silently falls back to 2.0 s.
+/// Like watch, an invalid WATCH_INTERVAL is an error (exit 1), not ignored.
 #[test]
-fn test_watch_interval_env_invalid_falls_back_to_default() {
+fn test_watch_interval_env_invalid_is_error() {
     let mut args: Vec<String> = vec!["-q".into(), "1".into(), "--".into()];
     args.extend(echo_cmd("env_invalid_sentinel"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let (ok, out, _) = run_rwatch_with_env(&args_ref, "WATCH_INTERVAL", "not_a_number");
-    assert!(ok);
-    let clean = strip_terminal_codes(&out);
-    assert!(
-        clean.contains("2.0s"),
-        "invalid WATCH_INTERVAL should fall back to 2.0s; got: {}", clean
-    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rwatch"))
+        .args(&args_ref).env("WATCH_INTERVAL", "not_a_number").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("WATCH_INTERVAL"),
+        "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("env_invalid_sentinel"),
+        "the command should never have run");
+}
+
+/// Like watch, ',' works as the decimal point too.
+#[test]
+fn test_interval_accepts_comma() {
+    let mut args: Vec<String> = vec!["-n".into(), "0,5".into(), "-q".into(), "1".into(), "--".into()];
+    args.extend(echo_cmd("comma_interval"));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (ok, out, err) = run_rwatch(&args_ref);
+    assert!(ok, "stderr: {}", err);
+    assert!(out.contains("Every 0.5s:"), "got: {}", out);
+}
+
+/// Intervals are kept within watch's bounds: at least 0.1 s, at most 31 days.
+#[test]
+fn test_interval_clamped_to_watch_bounds() {
+    for (n, shown) in [("0.01", "Every 0.1s:"), ("99999999", "Every 2678400.0s:")] {
+        let out = run_rwatch_for(&["-n", n, "--", "echo", "clamp"], Duration::from_millis(1000));
+        assert!(out.contains(shown), "-n {}: expected {:?}; got: {}", n, shown, out);
+    }
 }
 
 // ── diff across multiple runs ─────────────────────────────────────────────────
@@ -1275,10 +1368,10 @@ fn test_beep_not_emitted_on_success() {
 
 // ── exit code propagation (extended) ─────────────────────────────────────────
 
-/// rwatch must propagate exit code 2 from the watched command.
+/// With -e, rwatch passes on exit code 2 from the watched command.
 #[test]
 fn test_exit_code_2_propagated() {
-    let mut args: Vec<String> = vec!["-q".into(), "1".into(), "--".into()];
+    let mut args: Vec<String> = vec!["-e".into(), "--".into()];
     args.extend(exit_cmd(2));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let output = Command::new(env!("CARGO_BIN_EXE_rwatch"))
@@ -1421,7 +1514,7 @@ fn test_windows_quoted_search_string_with_space() {
 #[cfg(windows)]
 #[test]
 fn test_windows_command_not_found() {
-    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "no_such_cmd_rwatch_xyz"];
+    let args: Vec<&str> = vec!["-e", "-n", "0.1", "-t", "--", "no_such_cmd_rwatch_xyz"];
     let (ok, out, _) = run_rwatch(&args);
     let clean = strip_terminal_codes(&out);
     assert!(!ok, "unknown command should exit non-zero");
@@ -1465,11 +1558,11 @@ fn test_windows_exec_stderr_shown() {
     assert!(strip_terminal_codes(&out).contains("exec_err_xyz"), "got: {}", out);
 }
 
-/// --exec propagates the program's exit code.
+/// --exec with -e passes on the program's exit code.
 #[cfg(windows)]
 #[test]
 fn test_windows_exec_exit_code_propagated() {
-    let args: Vec<&str> = vec!["-x", "-q", "1", "-n", "0.1", "--", "cmd.exe", "/C", "exit", "9"];
+    let args: Vec<&str> = vec!["-x", "-e", "-n", "0.1", "--", "cmd.exe", "/C", "exit", "9"];
     let out = run_rwatch_timeout(&args, Duration::from_secs(10)).expect("rwatch should exit");
     assert_eq!(out.status.code(), Some(9));
 }
@@ -1505,7 +1598,7 @@ fn test_powershell_double_quotes() {
 #[cfg(windows)]
 #[test]
 fn test_powershell_command_not_found() {
-    let args: Vec<&str> = vec!["--powershell", "-q", "1", "-n", "0.1", "-t", "--", "No-SuchCmdRwatchXyz"];
+    let args: Vec<&str> = vec!["--powershell", "-e", "-n", "0.1", "-t", "--", "No-SuchCmdRwatchXyz"];
     let (ok, out, _) = run_rwatch(&args);
     let clean = strip_terminal_codes(&out);
     assert!(!ok, "unknown cmdlet should exit non-zero");
@@ -1608,12 +1701,12 @@ fn test_unix_printf_multiline() {
     assert!(clean.contains("pf_line_c"), "line c missing: {}", clean);
 }
 
-/// When the watched command is not found, sh exits non-zero and rwatch propagates it.
+/// When the watched command is not found, sh exits non-zero, which -e passes on.
 #[cfg(not(windows))]
 #[test]
 fn test_unix_command_not_found_exits_nonzero() {
     let args: Vec<&str> = vec![
-        "-q", "1", "--",
+        "-e", "--",
         "this_cmd_does_not_exist_xyz_rwatch_test_sentinel",
     ];
     let (ok, _, _) = run_rwatch(&args);
@@ -1625,7 +1718,7 @@ fn test_unix_command_not_found_exits_nonzero() {
 #[cfg(not(windows))]
 #[test]
 fn test_unix_command_not_found_message_shown() {
-    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "no_such_cmd_rwatch_xyz"];
+    let args: Vec<&str> = vec!["-e", "-n", "0.1", "-t", "--", "no_such_cmd_rwatch_xyz"];
     let (ok, out, _) = run_rwatch(&args);
     let clean = strip_terminal_codes(&out);
     assert!(!ok, "unknown command should exit non-zero");
@@ -1687,21 +1780,22 @@ fn test_invalid_interval_exits_nonzero() {
     assert!(!out.status.success(), "invalid -n should exit non-zero");
 }
 
-/// --exec with a program that doesn't exist reports the failure and exits non-zero.
+/// --exec with a program that doesn't exist: like watch, the reason is shown as
+/// the output and it counts as the command failing with status 127.
 #[test]
 fn test_exec_missing_program_reports_error() {
-    let args: Vec<&str> = vec!["-x", "-q", "1", "-n", "0.1", "--", "no_such_program_rwatch_xyz", "arg"];
+    let args: Vec<&str> = vec!["-x", "-e", "-n", "0.1", "--", "no_such_program_rwatch_xyz", "arg"];
     let out = run_rwatch_timeout(&args, Duration::from_secs(10))
-        .expect("rwatch -x with a missing program should exit");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "missing program should exit non-zero");
-    assert!(stderr.contains("Execution failed"), "error should be reported; stderr: {}", stderr);
+        .expect("rwatch -x -e with a missing program should exit");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(127), "like a shell, a missing program is status 127");
+    assert!(stdout.contains("no_such_program_rwatch_xyz:"), "the reason should be shown; stdout: {}", stdout);
 }
 
 /// A failing command's error message and its exit code are both reported.
 #[test]
 fn test_failure_shows_stderr_and_propagates_code() {
-    let args: Vec<&str> = vec!["-q", "1", "-n", "0.1", "-t", "--", "echo fail_msg_xyz 1>&2 && exit 3"];
+    let args: Vec<&str> = vec!["-e", "-n", "0.1", "-t", "--", "echo fail_msg_xyz 1>&2 && exit 3"];
     let output = Command::new(env!("CARGO_BIN_EXE_rwatch")).args(&args).output().unwrap();
     let clean = strip_terminal_codes(&String::from_utf8_lossy(&output.stdout));
     assert_eq!(output.status.code(), Some(3), "exit code 3 should propagate");
@@ -1865,4 +1959,18 @@ fn test_errexit_keeps_running_on_success() {
         run_rwatch_timeout(&args_ref, Duration::from_millis(1000)).is_none(),
         "-e with a succeeding command should keep running"
     );
+}
+
+// ── resize (-r) ──────────────────────────────────────────────────────────────
+
+/// -r/--no-rerun is accepted; without a terminal there's nothing to resize, so
+/// rwatch runs as usual.
+#[test]
+fn test_no_rerun_flag_accepted() {
+    let mut args: Vec<String> = vec!["-r".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "-t".into(), "--".into()];
+    args.extend(echo_cmd("no_rerun_ok"));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (ok, out, err) = run_rwatch(&args_ref);
+    assert!(ok, "stderr: {}", err);
+    assert!(out.contains("no_rerun_ok"), "got: {}", out);
 }
