@@ -11,7 +11,7 @@ A modern, cross-platform Rust alternative to `watch`, with color, diff, and more
 - Exits on error, output change, or unchanged output for N cycles
 - Customizable interval (via `-n`, `--interval`, or `WATCH_INTERVAL` env)
 - No-title, no-wrap, and direct exec modes
-- Press Space to run the command right away, or `q` to quit
+- Press Space to run the command right away, `q` to quit, or `s` to save a screenshot
 
 ## Usage
 
@@ -30,6 +30,7 @@ rwatch [OPTIONS] -- command [args...]
 - `-g, --chgexit`: Exit when output changes from the previous run
 - `-q, --equexit <cycles>`: Exit when output does not change for N cycles (N ≥ 1)
 - `-t, --no-title`: Hide header
+- `-s, --shotsdir <dir>`: Where the `s` key saves screenshots (default: the current directory)
 - `-r, --no-rerun`: Don't run the command again when the terminal is resized; just redraw its last output
 - `-w, --no-wrap`: Disable line wrapping (long lines are cut at the screen width)
 - `-x, --exec`: Run the command directly instead of through a shell (each argument is passed as-is)
@@ -41,6 +42,7 @@ While rwatch is waiting for the next run:
 
 - `Space`: run the command again right away
 - `q`: quit (Ctrl+C also works)
+- `s`: save a screenshot of the output as plain text, named `watch_YYYYmmdd-HHMMSS`, in the current directory or the `-s` directory
 
 When the terminal is resized, the command runs again so its output fits the new size, like `watch` (`-r` turns this off).
 

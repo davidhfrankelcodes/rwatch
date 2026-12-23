@@ -85,6 +85,10 @@ fn main() -> Result<()> {
             .short('r').long("no-rerun")
             .action(ArgAction::SetTrue)
             .help("Don't run the command again when the terminal is resized; just redraw its last output"))
+        .arg(Arg::new("shotsdir")
+            .short('s').long("shotsdir")
+            .value_name("dir")
+            .help("Directory to save screenshots (taken with the s key) into; default: the current directory"))
         .arg(Arg::new("powershell")
             .long("powershell")
             .action(ArgAction::SetTrue)
@@ -127,6 +131,7 @@ fn main() -> Result<()> {
     let exec_flag = matches.get_flag("exec");
     let no_wrap = matches.get_flag("no_wrap");
     let no_rerun = matches.get_flag("no_rerun");
+    let shotsdir = matches.get_one::<String>("shotsdir").map(std::path::PathBuf::from);
     // Only used on Windows; the flag is still parsed on all platforms for consistent help text.
     #[cfg_attr(not(windows), allow(unused_variables))]
     let powershell_flag = matches.get_flag("powershell");
@@ -319,6 +324,7 @@ fn main() -> Result<()> {
                 interval
             };
             let deadline = Instant::now() + sleep_dur;
+            let mut shot_taken = false;
             loop {
                 match wait_until(deadline, &ctrlc_rx, keys, drawn_size)? {
                     Wake::Timeout => {}
@@ -332,6 +338,20 @@ fn main() -> Result<()> {
                         drawn_size = crossterm::terminal::size().ok();
                         continue;
                     }
+                    // Like watch, at most one screenshot per wait.
+                    Wake::Screenshot if !shot_taken => {
+                        shot_taken = true;
+                        if let Ok((cols, rows)) = crossterm::terminal::size() {
+                            let header_rows = if last_title.is_some() { 2 } else { 0 };
+                            let body = compose_frame(None, &last_body, no_wrap, is_tty);
+                            let text = screenshot_text(&body, cols as usize, (rows as usize).saturating_sub(header_rows));
+                            let dir = shotsdir.as_deref().unwrap_or(Path::new(""));
+                            save_screenshot(dir, &text, Local::now())
+                                .map_err(|e| anyhow::anyhow!("screenshot in '{}': {}", dir.display(), e))?;
+                        }
+                        continue;
+                    }
+                    Wake::Screenshot => continue,
                     Wake::Quit => break 'watch,
                 }
                 break;
@@ -426,10 +446,13 @@ enum Wake {
     Quit,
     /// The terminal was resized.
     Resized,
+    /// s was pressed: save a screenshot.
+    Screenshot,
 }
 
 /// The action for a key pressed between runs, like watch: Space runs the
-/// command now, q quits. Ctrl+C quits too, since raw mode turns it into a key.
+/// command now, q quits, s saves a screenshot. Ctrl+C quits too, since raw
+/// mode turns it into a key.
 fn key_action(k: &KeyEvent) -> Option<Wake> {
     // Windows reports key releases too; only a press should count.
     if k.kind == KeyEventKind::Release { return None; }
@@ -438,6 +461,7 @@ fn key_action(k: &KeyEvent) -> Option<Wake> {
         KeyCode::Char('c') | KeyCode::Char('C') if ctrl => Some(Wake::Quit),
         KeyCode::Char('q') | KeyCode::Char('Q') if !ctrl => Some(Wake::Quit),
         KeyCode::Char(' ') => Some(Wake::RunNow),
+        KeyCode::Char('s') if !ctrl => Some(Wake::Screenshot),
         _ => None,
     }
 }
@@ -681,6 +705,61 @@ fn show_frame(frame: &str, is_tty: bool) -> std::io::Result<()> {
     out.flush()
 }
 
+/// The text of a screenshot, like watch's: the output area of a `cols` x
+/// `rows` screen, one line per screen row (long lines split where the terminal
+/// wraps them), without colors or highlighting.
+fn screenshot_text(body: &str, cols: usize, rows: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for (line, _) in fit_to_screen(body, cols.max(1), rows) {
+        let mut row = String::new();
+        let mut col = 0;
+        for (p, is_escape) in pieces(&line) {
+            if is_escape { continue; }
+            let c = p.chars().next().unwrap();
+            let w = char_width(c, col);
+            if col + w > cols && col > 0 {
+                out.push_str(row.trim_end());
+                out.push('\n');
+                used += 1;
+                row.clear();
+                col = 0;
+            }
+            if c == '\t' {
+                row.push_str(&" ".repeat(char_width(c, col)));
+            } else {
+                row.push(c);
+            }
+            col += char_width(c, col);
+        }
+        if used >= rows { break; }
+        out.push_str(row.trim_end());
+        out.push('\n');
+        used += 1;
+    }
+    out
+}
+
+/// Saves `text` as `watch_YYYYmmdd-HHMMSS` in `dir` (empty: the current
+/// directory), like watch. Another screenshot in the same second gets a
+/// `-000`, `-001`, ... suffix. Never overwrites an existing file.
+fn save_screenshot(dir: &Path, text: &str, now: chrono::DateTime<Local>) -> std::io::Result<std::path::PathBuf> {
+    let base = format!("watch_{}", now.format("%Y%m%d-%H%M%S"));
+    let names = std::iter::once(base.clone()).chain((0..1000).map(|n| format!("{}-{:03}", base, n)));
+    for name in names {
+        let path = dir.join(&name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many screenshots this second"))
+}
+
 /// The header, like watch's: `left` ("Every 2.0s: cmd") on the left and
 /// `right` ("host: date") against the right edge of a `cols`-wide screen.
 /// The command is cut to make room for `right`; if even `right` doesn't fit,
@@ -746,7 +825,7 @@ fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_to_screen, highlight_changes, key_action, title_line, truncate_visible, visible_width, Wake};
+    use super::{fit_to_screen, highlight_changes, key_action, save_screenshot, screenshot_text, title_line, truncate_visible, visible_width, Wake};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent { KeyEvent::new(code, mods) }
@@ -757,6 +836,43 @@ mod tests {
         assert_eq!(key_action(&press(KeyCode::Char('q'), KeyModifiers::NONE)), Some(Wake::Quit));
         assert_eq!(key_action(&press(KeyCode::Char('Q'), KeyModifiers::SHIFT)), Some(Wake::Quit));
         assert_eq!(key_action(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Wake::Quit));
+    }
+
+    #[test]
+    fn keys_s_takes_screenshot() {
+        assert_eq!(key_action(&press(KeyCode::Char('s'), KeyModifiers::NONE)), Some(Wake::Screenshot));
+        assert_eq!(key_action(&press(KeyCode::Char('s'), KeyModifiers::CONTROL)), None);
+    }
+
+    #[test]
+    fn screenshot_text_is_plain_screen_rows() {
+        // Highlighting is dropped; a long line becomes one row per screen row.
+        let body = "a\x1b[7mb\x1b[27mc\n0123456789AB\n";
+        assert_eq!(screenshot_text(body, 10, 24), "abc\n0123456789\nAB\n");
+    }
+
+    #[test]
+    fn screenshot_text_only_what_fits() {
+        let body: String = (1..=10).map(|i| format!("line{}\n", i)).collect();
+        assert_eq!(screenshot_text(&body, 80, 3), "line1\nline2\nline3\n");
+    }
+
+    #[test]
+    fn screenshot_files_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("rwatch_shots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = chrono::Local::now();
+        let a = save_screenshot(&dir, "one\n", now).unwrap();
+        let b = save_screenshot(&dir, "two\n", now).unwrap();
+        let c = save_screenshot(&dir, "three\n", now).unwrap();
+        let name = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let base = format!("watch_{}", now.format("%Y%m%d-%H%M%S"));
+        assert_eq!(name(&a), base);
+        assert_eq!(name(&b), format!("{}-000", base));
+        assert_eq!(name(&c), format!("{}-001", base));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
