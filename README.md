@@ -20,7 +20,7 @@ rwatch [OPTIONS] -- command [args...]
 ```
 
 ### Common Options
-- `-n, --interval <seconds>`: Set update interval (default: 2, or `$WATCH_INTERVAL`)
+- `-n, --interval <seconds>`: Set update interval (default: 2, or `$WATCH_INTERVAL`). Kept between 0.1 seconds and 31 days; `.` or `,` works as the decimal point
 - `-p, --precise`: Keep a steady interval between run starts, even when the command takes a while
 - `-d, --differences[=permanent]`: Highlight characters that changed since the previous run in reverse video, like `watch`; with `=permanent`, anything that has changed since the first run stays highlighted
 - `--diff-style <highlight|lines>`: How `-d` shows changes. `lines` marks added (`+`) and removed (`-`) lines instead (with `=permanent`, compared against the first run). Implies `-d`

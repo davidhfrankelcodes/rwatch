@@ -21,6 +21,9 @@ All notable changes to rwatch are listed here.
   the last run failed. Only `-e/--errexit` exits with the command's status.
   Usage errors exit `1` (was `2`). Scripts that relied on rwatch passing on the
   command's status should add `-e`.
+- **Intervals are parsed like `watch`.** `-n` and `WATCH_INTERVAL` accept
+  `,` as well as `.` as the decimal point, and are capped at 31 days. An
+  invalid `WATCH_INTERVAL` is now an error; it used to be ignored.
 - **`-x` with a program that can't be started keeps watching**, showing the
   reason as the output with status 127, like `watch`. It used to stop rwatch.
 - **`-d/--differences` now highlights changes like `watch`.** Characters that

@@ -119,14 +119,18 @@ fn main() -> Result<()> {
     let diff_flag = matches.contains_id("differences") || style_given;
     let diff_lines = matches.get_one::<String>("diff_style").is_some_and(|s| s == "lines");
     let perm_flag = matches.get_one::<String>("differences").map(|v| v == "permanent").unwrap_or(false);
-    let interval_secs: f64 = if let Some(ValueSource::CommandLine) = matches.value_source("interval") {
-        matches.get_one::<String>("interval").unwrap().parse()?
-    } else if let Ok(env_val) = env::var("WATCH_INTERVAL") {
-        env_val.parse().unwrap_or(2.0)
-    } else {
-        2.0
-    };
-    let interval = Duration::from_secs_f64(interval_secs.max(0.1));
+    // Like watch: WATCH_INTERVAL must be valid if set, and -n overrides it.
+    let mut interval_secs = 2.0;
+    if let Ok(env_val) = env::var("WATCH_INTERVAL") {
+        interval_secs = parse_interval(&env_val)
+            .ok_or_else(|| anyhow::anyhow!("could not parse interval from WATCH_INTERVAL: '{}'", env_val))?;
+    }
+    if let Some(ValueSource::CommandLine) = matches.value_source("interval") {
+        let arg = matches.get_one::<String>("interval").unwrap();
+        interval_secs = parse_interval(arg)
+            .ok_or_else(|| anyhow::anyhow!("failed to parse interval: '{}'", arg))?;
+    }
+    let interval = Duration::from_secs_f64(interval_secs);
     let precise = matches.get_flag("precise");
     let no_title = matches.get_flag("no_title");
     let beep = matches.get_flag("beep");
@@ -665,6 +669,15 @@ fn highlight_changes(old: &str, new: &str, mut sticky: Option<&mut Vec<Vec<bool>
     out
 }
 
+/// Parses an interval in seconds like watch: either '.' or ',' works as the
+/// decimal point, and values are kept between 0.1 s and 31 days.
+fn parse_interval(s: &str) -> Option<f64> {
+    const MAX: f64 = 31.0 * 24.0 * 60.0 * 60.0;
+    let v: f64 = s.trim().replace(',', ".").parse().ok()?;
+    if v.is_nan() { return None; }
+    Some(v.clamp(0.1, MAX))
+}
+
 /// The full screen: the header (if any), a blank line, then `body`. On a
 /// terminal, the header is fitted to the current width and, with -w, long
 /// lines of `body` are cut at it.
@@ -831,7 +844,7 @@ fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_to_screen, highlight_changes, key_action, save_screenshot, screenshot_text, title_line, truncate_visible, visible_width, Wake};
+    use super::{fit_to_screen, parse_interval, highlight_changes, key_action, save_screenshot, screenshot_text, title_line, truncate_visible, visible_width, Wake};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent { KeyEvent::new(code, mods) }
@@ -842,6 +855,20 @@ mod tests {
         assert_eq!(key_action(&press(KeyCode::Char('q'), KeyModifiers::NONE)), Some(Wake::Quit));
         assert_eq!(key_action(&press(KeyCode::Char('Q'), KeyModifiers::SHIFT)), Some(Wake::Quit));
         assert_eq!(key_action(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Wake::Quit));
+    }
+
+    #[test]
+    fn interval_parsing_like_watch() {
+        assert_eq!(parse_interval("1.5"), Some(1.5));
+        assert_eq!(parse_interval("1,5"), Some(1.5));
+        assert_eq!(parse_interval(" 2 "), Some(2.0));
+        assert_eq!(parse_interval("0"), Some(0.1));
+        assert_eq!(parse_interval("-3"), Some(0.1));
+        assert_eq!(parse_interval("99999999"), Some(2678400.0));
+        assert_eq!(parse_interval("inf"), Some(2678400.0));
+        assert_eq!(parse_interval("NaN"), None);
+        assert_eq!(parse_interval("abc"), None);
+        assert_eq!(parse_interval(""), None);
     }
 
     #[test]

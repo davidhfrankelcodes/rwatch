@@ -37,6 +37,20 @@ fn run_rwatch_timeout(args: &[&str], limit: Duration) -> Option<Output> {
     }
 }
 
+/// Runs rwatch for `dur`, stops it, and returns what it printed so far.
+fn run_rwatch_for(args: &[&str], dur: Duration) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rwatch"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rwatch");
+    std::thread::sleep(dur);
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("wait_with_output failed");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// A fresh temp-file path, unique per test and process, used to count how many
 /// times rwatch ran the watched command (each run appends one line).
 fn counter_file(tag: &str) -> PathBuf {
@@ -1070,19 +1084,39 @@ fn test_title_shows_default_two_second_interval() {
     );
 }
 
-/// WATCH_INTERVAL set to a non-numeric value silently falls back to 2.0 s.
+/// Like watch, an invalid WATCH_INTERVAL is an error (exit 1), not ignored.
 #[test]
-fn test_watch_interval_env_invalid_falls_back_to_default() {
+fn test_watch_interval_env_invalid_is_error() {
     let mut args: Vec<String> = vec!["-q".into(), "1".into(), "--".into()];
     args.extend(echo_cmd("env_invalid_sentinel"));
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let (ok, out, _) = run_rwatch_with_env(&args_ref, "WATCH_INTERVAL", "not_a_number");
-    assert!(ok);
-    let clean = strip_terminal_codes(&out);
-    assert!(
-        clean.contains("2.0s"),
-        "invalid WATCH_INTERVAL should fall back to 2.0s; got: {}", clean
-    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rwatch"))
+        .args(&args_ref).env("WATCH_INTERVAL", "not_a_number").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("WATCH_INTERVAL"),
+        "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("env_invalid_sentinel"),
+        "the command should never have run");
+}
+
+/// Like watch, ',' works as the decimal point too.
+#[test]
+fn test_interval_accepts_comma() {
+    let mut args: Vec<String> = vec!["-n".into(), "0,5".into(), "-q".into(), "1".into(), "--".into()];
+    args.extend(echo_cmd("comma_interval"));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (ok, out, err) = run_rwatch(&args_ref);
+    assert!(ok, "stderr: {}", err);
+    assert!(out.contains("Every 0.5s:"), "got: {}", out);
+}
+
+/// Intervals are kept within watch's bounds: at least 0.1 s, at most 31 days.
+#[test]
+fn test_interval_clamped_to_watch_bounds() {
+    for (n, shown) in [("0.01", "Every 0.1s:"), ("99999999", "Every 2678400.0s:")] {
+        let out = run_rwatch_for(&["-n", n, "--", "echo", "clamp"], Duration::from_millis(1000));
+        assert!(out.contains(shown), "-n {}: expected {:?}; got: {}", n, shown, out);
+    }
 }
 
 // ── diff across multiple runs ─────────────────────────────────────────────────
