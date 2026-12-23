@@ -357,6 +357,21 @@ fn test_no_color_strips_ansi() {
     }
 }
 
+/// -C/--no-color turns colors off; whichever of -c and -C comes last wins.
+#[test]
+fn test_no_color_flag_overrides_color() {
+    let red = "[31mred[0m";
+    for (flags, colored) in [(vec!["-c", "-C"], false), (vec!["-C", "-c"], true), (vec!["--no-color"], false)] {
+        let mut args: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        args.extend(["-q", "1", "-n", "0.1", "-t", "--"].map(String::from));
+        args.extend(echo_cmd(red));
+        let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let (ok, out, err) = run_rwatch(&args_ref);
+        assert!(ok, "{:?}: stderr: {}", flags, err);
+        assert_eq!(out.contains("[31m"), colored, "{:?}: got {:?}", flags, out);
+    }
+}
+
 // ── exit conditions ───────────────────────────────────────────────────────────
 
 /// -g exits as soon as the output differs from the previous run: the command's

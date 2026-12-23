@@ -25,6 +25,7 @@ rwatch [OPTIONS] -- command [args...]
 - `-d, --differences[=permanent]`: Highlight characters that changed since the previous run in reverse video, like `watch`; with `=permanent`, anything that has changed since the first run stays highlighted
 - `--diff-style <highlight|lines>`: How `-d` shows changes. `lines` marks added (`+`) and removed (`-`) lines instead (with `=permanent`, compared against the first run). Implies `-d`
 - `-c, --color`: Show ANSI color sequences
+- `-C, --no-color`: Don't show ANSI color sequences (the default); overrides an earlier `-c`
 - `-b, --beep`: Beep if command exits non-zero
 - `-e, --errexit`: Freeze on error and exit after key press, with the command's exit status
 - `-g, --chgexit`: Exit when output changes from the previous run
