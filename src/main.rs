@@ -179,7 +179,7 @@ fn main() -> Result<()> {
     // exits with the failing command's status.
     let mut exit_code = 0i32;
     // What's on screen, so -r can lay it out again after a resize.
-    let mut last_title: Option<(String, String)> = None;
+    let mut last_title: Option<Header> = None;
     let mut last_body = String::new();
     let mut drawn_size: Option<(u16, u16)> = None;
 
@@ -236,8 +236,10 @@ fn main() -> Result<()> {
                 c
             };
 
+            let started = Instant::now();
             let (status_code, raw_output) = run_combined(cmd, &cwd)
                 .map_err(|e| anyhow::Error::new(ExecError(e.to_string())))?;
+            let took = started.elapsed();
             let failed = status_code != 0;
 
             if beep && failed {
@@ -260,10 +262,12 @@ fn main() -> Result<()> {
                 }
             }
 
-            let title = (!no_title).then(|| (
-                format!("Every {:.1}s: {}", interval_secs, cmd_str),
-                format!("{}: {}", hostname, Local::now().format("%a %b %e %H:%M:%S %Y")),
-            ));
+            let title = (!no_title).then(|| Header {
+                every: format!("Every {:.1}s: ", interval_secs),
+                command: cmd_str.clone(),
+                host_time: format!("{}: {}", hostname, Local::now().format("%a %b %e %H:%M:%S %Y")),
+                result: run_result(took, status_code),
+            });
             let mut frame = String::new();
 
             if perm_flag && base.is_none() {
@@ -678,15 +682,33 @@ fn parse_interval(s: &str) -> Option<f64> {
     Some(v.clamp(0.1, MAX))
 }
 
-/// The full screen: the header (if any), a blank line, then `body`. On a
+/// The two header lines, like watch's:
+///
+/// ```text
+/// Every 2.0s: make test                    host: Tue Dec 22 14:03:00 2026
+///                                                          in 1.234s (0)
+/// ```
+struct Header {
+    /// "Every 2.0s: "
+    every: String,
+    command: String,
+    /// "host: date"
+    host_time: String,
+    /// "in 1.234s (0)": how long the run took, and its exit status.
+    result: String,
+}
+
+/// The full screen: the two header lines (if any), then `body`. On a
 /// terminal, the header is fitted to the current width and, with -w, long
 /// lines of `body` are cut at it.
-fn compose_frame(title: Option<&(String, String)>, body: &str, no_wrap: bool, is_tty: bool) -> String {
+fn compose_frame(title: Option<&Header>, body: &str, no_wrap: bool, is_tty: bool) -> String {
     let cols = if is_tty { crossterm::terminal::size().ok().map(|(c, _)| c as usize) } else { None };
     let mut frame = String::new();
-    if let Some((left, right)) = title {
-        frame.push_str(&title_line(left, right, cols));
-        frame.push_str("\n\n");
+    if let Some(h) = title {
+        frame.push_str(&title_line(&h.every, &h.command, &h.host_time, cols));
+        frame.push('\n');
+        frame.push_str(&right_align(&h.result, cols));
+        frame.push('\n');
     }
     match cols {
         Some(cols) if no_wrap => {
@@ -779,20 +801,55 @@ fn save_screenshot(dir: &Path, text: &str, now: chrono::DateTime<Local>) -> std:
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many screenshots this second"))
 }
 
-/// The header, like watch's: `left` ("Every 2.0s: cmd") on the left and
-/// `right` ("host: date") against the right edge of a `cols`-wide screen.
-/// The command is cut to make room for `right`; if even `right` doesn't fit,
-/// it's dropped and the header is cut to one row. With no screen width
-/// (output piped), the two parts are just separated by spaces.
-fn title_line(left: &str, right: &str, cols: Option<usize>) -> String {
-    let Some(cols) = cols else { return format!("{}    {}", left, right) };
+/// The first header line, laid out by watch's rules on a `cols`-wide screen:
+/// `right` ("host: date") against the right edge, and `every` ("Every 2.0s: ")
+/// then `command` on the left. The command is cut and ends in an ellipsis
+/// if it doesn't fit with a space before `right`, and left out if not even
+/// that fits; `every` is left out if it doesn't fit either. If `right`
+/// doesn't fit, the line is empty. With no screen width (output piped),
+/// the parts are just separated by spaces.
+fn title_line(every: &str, command: &str, right: &str, cols: Option<usize>) -> String {
+    let Some(cols) = cols else { return format!("{}{}    {}", every, command, right) };
     let rw = visible_width(right);
-    if rw + 1 >= cols {
-        return truncate_visible(left, cols);
+    if cols < rw { return String::new(); }
+    let ew = visible_width(every);
+    let mut left = String::new();
+    if cols >= ew + rw {
+        let avail = cols - ew - rw;
+        left.push_str(every);
+        if avail > visible_width(command) {
+            left.push_str(command);
+        } else if avail > 1 {
+            // Leave room for the ellipsis and the space before `right`.
+            left.push_str(&truncate_visible(command, avail - 2));
+            left.push('\u{2026}');
+        }
     }
-    let left = truncate_visible(left, cols - rw - 1);
     let pad = cols - visible_width(&left) - rw;
     format!("{}{}{}", left, " ".repeat(pad), right)
+}
+
+/// `s` against the right edge of a `cols`-wide screen, or nothing if it
+/// doesn't fit, like watch's second header line. Unaligned when piped.
+fn right_align(s: &str, cols: Option<usize>) -> String {
+    let w = visible_width(s);
+    match cols {
+        None => s.to_string(),
+        Some(cols) if cols >= w => format!("{}{}", " ".repeat(cols - w), s),
+        Some(_) => String::new(),
+    }
+}
+
+/// watch's summary of a run for the second header line: "in 1.234s (0)",
+/// with "<0.001s" and ">1 day" at the extremes.
+fn run_result(took: Duration, code: i32) -> String {
+    if took > Duration::from_secs(24 * 60 * 60) {
+        format!("in >1 day ({})", code)
+    } else if took < Duration::from_millis(1) {
+        format!("in <0.001s ({})", code)
+    } else {
+        format!("in {:.3}s ({})", took.as_secs_f64(), code)
+    }
 }
 
 /// Lays out `frame` on a `cols` x `rows` screen. Returns the lines that fit,
@@ -844,8 +901,9 @@ fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_to_screen, parse_interval, highlight_changes, key_action, save_screenshot, screenshot_text, title_line, truncate_visible, visible_width, Wake};
+    use super::{fit_to_screen, parse_interval, right_align, run_result, highlight_changes, key_action, save_screenshot, screenshot_text, title_line, truncate_visible, visible_width, Wake};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use std::time::Duration;
 
     fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent { KeyEvent::new(code, mods) }
 
@@ -959,29 +1017,55 @@ mod tests {
         assert_eq!(highlight_changes("aaa", "aaa", None), "aaa");
     }
 
+    const HT: &str = "host: Tue Dec 22 14:03:00 2026"; // 30 columns
+
     #[test]
     fn title_right_part_against_right_edge() {
-        let t = title_line("Every 2.0s: ls", "host: Tue Dec 22 14:03:00 2026", Some(60));
+        let t = title_line("Every 2.0s: ", "ls", HT, Some(60));
         assert_eq!(visible_width(&t), 60);
         assert!(t.starts_with("Every 2.0s: ls "));
-        assert!(t.ends_with(" host: Tue Dec 22 14:03:00 2026"));
+        assert!(t.ends_with(HT));
     }
 
     #[test]
-    fn title_long_command_cut_to_keep_right_part() {
-        let t = title_line(&format!("Every 2.0s: {}", "x".repeat(100)), "host: now", Some(40));
-        assert_eq!(visible_width(&t), 40);
-        assert!(t.ends_with(" host: now"), "got {:?}", t);
+    fn title_long_command_ends_in_ellipsis() {
+        let t = title_line("Every 2.0s: ", &"x".repeat(100), HT, Some(60));
+        // 60 - 12 - 30 = 18 columns: 16 of the command, the ellipsis, a space.
+        assert_eq!(t, format!("Every 2.0s: {}\u{2026} {}", "x".repeat(16), HT));
     }
 
     #[test]
-    fn title_right_part_dropped_when_too_narrow() {
-        assert_eq!(title_line("Every 2.0s: ls", "a-long-hostname: date", Some(10)), "Every 2.0s");
+    fn title_command_needs_a_space_before_right_part() {
+        // Exactly as wide as the room left: no space, so it's cut instead.
+        let t = title_line("Every 2.0s: ", "abcdef", HT, Some(12 + 6 + 30));
+        assert_eq!(t, format!("Every 2.0s: abcd\u{2026} {}", HT));
+        let t = title_line("Every 2.0s: ", "abcdef", HT, Some(12 + 7 + 30));
+        assert_eq!(t, format!("Every 2.0s: abcdef {}", HT));
+    }
+
+    #[test]
+    fn title_narrow_screens() {
+        // Room for "Every" but not for any of the command.
+        assert_eq!(title_line("Every 2.0s: ", "ls", HT, Some(43)), format!("Every 2.0s:  {}", HT));
+        // No room for "Every": just the right part.
+        assert_eq!(title_line("Every 2.0s: ", "ls", HT, Some(35)), format!("{}{}", " ".repeat(5), HT));
+        // Not even the right part fits: nothing.
+        assert_eq!(title_line("Every 2.0s: ", "ls", HT, Some(20)), "");
     }
 
     #[test]
     fn title_without_width_uses_spaces() {
-        assert_eq!(title_line("Every 2.0s: ls", "host: now", None), "Every 2.0s: ls    host: now");
+        assert_eq!(title_line("Every 2.0s: ", "ls", "host: now", None), "Every 2.0s: ls    host: now");
+    }
+
+    #[test]
+    fn second_header_line() {
+        assert_eq!(run_result(Duration::from_millis(1234), 0), "in 1.234s (0)");
+        assert_eq!(run_result(Duration::from_micros(10), 3), "in <0.001s (3)");
+        assert_eq!(run_result(Duration::from_secs(90_000), 1), "in >1 day (1)");
+        assert_eq!(right_align("in 1.234s (0)", Some(20)), "       in 1.234s (0)");
+        assert_eq!(right_align("in 1.234s (0)", Some(5)), "");
+        assert_eq!(right_align("in 1.234s (0)", None), "in 1.234s (0)");
     }
 
     #[test]

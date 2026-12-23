@@ -33,7 +33,9 @@ All notable changes to rwatch are listed here.
   markers are still available with `--diff-style=lines`.
 - **The header matches `watch`.** It now shows the hostname and date, as
   `hostname: Tue Dec 22 14:03:00 2026`, against the right edge of the screen.
-  A long command is cut to make room for it. The date was `2026-12-22 14:03:00`.
+  A long command is cut to make room for it, ending in `…`. The date was
+  `2026-12-22 14:03:00`. A second line, as in current `watch`, shows how long
+  the last run took and its exit status, e.g. `in 0.012s (0)`.
 
 ## [0.2.0] - 2026-12-16
 

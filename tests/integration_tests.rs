@@ -606,6 +606,21 @@ fn test_title_shows_hostname() {
     assert!(title.contains(&format!("{}: ", host)), "title should show '{}: '; got: {:?}", host, title);
 }
 
+/// The second header line shows how long the run took and its exit status,
+/// like watch: "in 0.012s (0)".
+#[test]
+fn test_header_second_line_shows_time_and_status() {
+    for (code, want) in [(0, "(0)"), (3, "(3)")] {
+        let mut args: Vec<String> = vec!["-q".into(), "1".into(), "-n".into(), "0.1".into(), "--".into()];
+        args.extend(exit_cmd(code));
+        let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let (_, out, err) = run_rwatch(&args_ref);
+        let second = out.lines().nth(1).unwrap_or("");
+        assert!(second.starts_with("in ") && second.ends_with(want),
+            "exit {}: expected 'in <time>s {}', got {:?}; stderr: {}", code, want, second, err);
+    }
+}
+
 /// The machine's hostname, found the way a user would (`hostname` exists on
 /// Windows, macOS and Linux).
 fn gethostname_for_test() -> String {
