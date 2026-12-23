@@ -195,7 +195,7 @@ fn main() -> Result<()> {
             }
 
             let run_size = if is_tty { crossterm::terminal::size().ok() } else { None };
-            let cmd = if exec_flag {
+            let mut cmd = if exec_flag {
                 // Pass the arguments straight through, so ones containing spaces
                 // survive. A single argument (e.g. -x -- "ls -l") is still split
                 // into words, as before.
@@ -236,6 +236,11 @@ fn main() -> Result<()> {
                 c
             };
 
+            // Like watch, tell the command the screen size, so programs that
+            // fit their output to the terminal (e.g. ls) do so here too.
+            if let Some((cols, rows)) = run_size {
+                cmd.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
+            }
             let started = Instant::now();
             let (status_code, raw_output) = run_combined(cmd, &cwd)
                 .map_err(|e| anyhow::Error::new(ExecError(e.to_string())))?;

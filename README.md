@@ -47,6 +47,11 @@ While rwatch is waiting for the next run:
 
 When the terminal is resized, the command runs again so its output fits the new size, like `watch` (`-r` turns this off).
 
+### Environment
+
+- `WATCH_INTERVAL`: the default update interval, following the same rules as `-n`
+- `COLUMNS` and `LINES` are set for the command to the terminal's size, like `watch`, so programs that fit their output to the screen (e.g. `ls`) do so
+
 ### Exit status
 
 Like `watch`, rwatch exits with `0` however it stops (`q`, Ctrl+C, `-g`, `-q`), even if the command failed. With `-e`, it exits with the failing command's status. Usage errors exit `1`, and failures to run the command at all exit `2`.

@@ -12,6 +12,8 @@ All notable changes to rwatch are listed here.
   current directory, or the `-s` directory.
 - **`-C/--no-color`, like `watch`**, to turn colors off again after `-c`
   (e.g. in an alias).
+- **`COLUMNS` and `LINES` are set for the command** to the terminal's size,
+  like `watch`, so programs such as `ls` fit their output to the screen.
 - **Re-run on resize, and `-r/--no-rerun`, like `watch`.** Resizing the
   terminal runs the command again so its output fits. With `-r`, the last
   output is redrawn at the new size instead.
