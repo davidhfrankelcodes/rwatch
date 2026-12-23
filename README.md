@@ -26,7 +26,7 @@ rwatch [OPTIONS] -- command [args...]
 - `--diff-style <highlight|lines>`: How `-d` shows changes. `lines` marks added (`+`) and removed (`-`) lines instead (with `=permanent`, compared against the first run). Implies `-d`
 - `-c, --color`: Show ANSI color sequences
 - `-b, --beep`: Beep if command exits non-zero
-- `-e, --errexit`: Freeze on error and exit after key press
+- `-e, --errexit`: Freeze on error and exit after key press, with the command's exit status
 - `-g, --chgexit`: Exit when output changes from the previous run
 - `-q, --equexit <cycles>`: Exit when output does not change for N cycles (N ≥ 1)
 - `-t, --no-title`: Hide header
@@ -40,6 +40,10 @@ While rwatch is waiting for the next run:
 
 - `Space`: run the command again right away
 - `q`: quit (Ctrl+C also works)
+
+### Exit status
+
+Like `watch`, rwatch exits with `0` however it stops (`q`, Ctrl+C, `-g`, `-q`), even if the command failed. With `-e`, it exits with the failing command's status. Usage errors exit `1`, and failures to run the command at all exit `2`.
 
 ### Examples
 

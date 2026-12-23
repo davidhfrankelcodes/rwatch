@@ -90,7 +90,15 @@ fn main() -> Result<()> {
             .required(true)
             .trailing_var_arg(true)
             .num_args(1..))
-        .get_matches();
+        .try_get_matches()
+        .unwrap_or_else(|e| {
+            // Like watch: --help and --version exit 0, usage errors exit 1.
+            if e.use_stderr() {
+                let _ = e.print();
+                std::process::exit(1);
+            }
+            e.exit()
+        });
 
     // Asking for a diff style also turns diffs on.
     let style_given = matches.value_source("diff_style") == Some(ValueSource::CommandLine);
@@ -147,9 +155,9 @@ fn main() -> Result<()> {
     let mut equal_count = 0u32;
     let mut next = Instant::now();
     let ansi_regex = Regex::new(r"\x1b\[.*?[@-~]").unwrap();
-    // loop always runs at least once; 0 is overwritten before being read
-    #[allow(unused_assignments)]
-    let mut last_status = 0i32;
+    // Like watch, rwatch exits 0 however it stops, except with -e, where it
+    // exits with the failing command's status.
+    let mut exit_code = 0i32;
 
     // IIFE so that `?` errors still reach the cleanup below.
     let loop_result: Result<()> = (|| {
@@ -203,12 +211,11 @@ fn main() -> Result<()> {
                 c
             };
 
-            let (status, raw_output) = run_combined(cmd, &cwd)
-                .map_err(|e| anyhow::anyhow!("Execution failed: {}", e))?;
-            let status_code = status.code().unwrap_or(1);
-            last_status = status_code;
+            let (status_code, raw_output) = run_combined(cmd, &cwd)
+                .map_err(|e| anyhow::Error::new(ExecError(e.to_string())))?;
+            let failed = status_code != 0;
 
-            if beep && !status.success() {
+            if beep && failed {
                 write!(stdout(), "\x07")?; stdout().flush()?;
             }
 
@@ -291,7 +298,8 @@ fn main() -> Result<()> {
                 } else { equal_count = 0; }
             }
             if chgexit && prev.as_deref().is_some_and(|p| p != stdout_str) { break; }
-            if errexit && !status.success() {
+            if errexit && failed {
+                exit_code = status_code;
                 // Freeze the last output and wait for a key, like watch -e.
                 // Without a terminal there's no one to press a key: just exit.
                 if is_tty && stdin().is_terminal() {
@@ -341,12 +349,42 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
+    if let Err(e) = &loop_result {
+        // Like watch: problems running the command (not its exit status) exit 2.
+        if let Some(ExecError(msg)) = e.downcast_ref::<ExecError>() {
+            eprintln!("rwatch: unable to run the command: {}", msg);
+            std::process::exit(2);
+        }
+    }
     loop_result?;
 
-    if last_status != 0 {
-        std::process::exit(last_status);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
     Ok(())
+}
+
+/// A failure to run the command at all (e.g. creating the pipe), as opposed
+/// to the command itself failing.
+#[derive(Debug)]
+struct ExecError(String);
+
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for ExecError {}
+
+/// The exit status to report for the command, like a shell would: its exit
+/// code, or 128 + the signal number if a signal killed it.
+fn status_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() { return code; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() { return 128 + sig; }
+    }
+    1
 }
 
 /// Blocks until a key is pressed. Raw mode is on while waiting, so any key
@@ -431,21 +469,31 @@ fn wait_interval(dur: Duration, ctrlc_rx: &mpsc::Receiver<()>, keys: bool) -> st
 /// Runs `cmd` in `cwd` with its stdout and stderr sent to the same pipe, so
 /// error messages show up interleaved with normal output in the order they were
 /// written, like watch. Stdin is closed so the command can't block on input.
-fn run_combined(mut cmd: ProcCommand, cwd: &Path) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+///
+/// Returns the exit status (see `status_code`) and the output. If the program
+/// can't be started (e.g. `-x` with a missing program), that counts as the
+/// command failing with status 127 and the reason as its output, like watch.
+fn run_combined(mut cmd: ProcCommand, cwd: &Path) -> std::io::Result<(i32, Vec<u8>)> {
     let (mut reader, writer) = std::io::pipe()?;
     let writer_err = writer.try_clone()?;
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(writer)
         .stderr(writer_err);
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let msg = format!("{}: {}\n", cmd.get_program().to_string_lossy(), e);
+            return Ok((127, msg.into_bytes()));
+        }
+    };
     // `cmd` still holds the write ends; drop them so reading stops at EOF
     // once the child (and anything it started) closes its copies.
     drop(cmd);
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf)?;
     let status = child.wait()?;
-    Ok((status, buf))
+    Ok((status_code(status), buf))
 }
 
 /// Splits a line into pieces: ANSI CSI escape sequences (which take no screen

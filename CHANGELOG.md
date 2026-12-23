@@ -9,6 +9,12 @@ All notable changes to rwatch are listed here.
   Space to run the command again right away, or `q` to quit.
 
 ### Changed
+- **Exit status matches `watch`.** rwatch exits `0` however it stops, even if
+  the last run failed. Only `-e/--errexit` exits with the command's status.
+  Usage errors exit `1` (was `2`). Scripts that relied on rwatch passing on the
+  command's status should add `-e`.
+- **`-x` with a program that can't be started keeps watching**, showing the
+  reason as the output with status 127, like `watch`. It used to stop rwatch.
 - **`-d/--differences` now highlights changes like `watch`.** Characters that
   differ from the previous run are shown in reverse video, and nothing is
   highlighted on the first run. With `-d=permanent`, every position that has
