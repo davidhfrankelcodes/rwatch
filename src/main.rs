@@ -81,6 +81,10 @@ fn main() -> Result<()> {
             .short('w').long("no-wrap")
             .action(ArgAction::SetTrue)
             .help("Turn off line wrapping; long lines are cut at the screen width"))
+        .arg(Arg::new("no_rerun")
+            .short('r').long("no-rerun")
+            .action(ArgAction::SetTrue)
+            .help("Don't run the command again when the terminal is resized; just redraw its last output"))
         .arg(Arg::new("powershell")
             .long("powershell")
             .action(ArgAction::SetTrue)
@@ -122,6 +126,7 @@ fn main() -> Result<()> {
     let color = matches.get_flag("color");
     let exec_flag = matches.get_flag("exec");
     let no_wrap = matches.get_flag("no_wrap");
+    let no_rerun = matches.get_flag("no_rerun");
     // Only used on Windows; the flag is still parsed on all platforms for consistent help text.
     #[cfg_attr(not(windows), allow(unused_variables))]
     let powershell_flag = matches.get_flag("powershell");
@@ -158,10 +163,14 @@ fn main() -> Result<()> {
     // Like watch, rwatch exits 0 however it stops, except with -e, where it
     // exits with the failing command's status.
     let mut exit_code = 0i32;
+    // What's on screen, so -r can lay it out again after a resize.
+    let mut last_title: Option<(String, String)> = None;
+    let mut last_body = String::new();
+    let mut drawn_size: Option<(u16, u16)> = None;
 
     // IIFE so that `?` errors still reach the cleanup below.
     let loop_result: Result<()> = (|| {
-        loop {
+        'watch: loop {
             next += interval;
 
             // Check for Ctrl+C that arrived before or during the previous sleep.
@@ -170,6 +179,7 @@ fn main() -> Result<()> {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
 
+            let run_size = if is_tty { crossterm::terminal::size().ok() } else { None };
             let cmd = if exec_flag {
                 // Pass the arguments straight through, so ones containing spaces
                 // survive. A single argument (e.g. -x -- "ls -l") is still split
@@ -235,14 +245,11 @@ fn main() -> Result<()> {
                 }
             }
 
+            let title = (!no_title).then(|| (
+                format!("Every {:.1}s: {}", interval_secs, cmd_str),
+                format!("{}: {}", hostname, Local::now().format("%a %b %e %H:%M:%S %Y")),
+            ));
             let mut frame = String::new();
-            if !no_title {
-                let left = format!("Every {:.1}s: {}", interval_secs, cmd_str);
-                let right = format!("{}: {}", hostname, Local::now().format("%a %b %e %H:%M:%S %Y"));
-                let cols = if is_tty { crossterm::terminal::size().ok().map(|(c, _)| c as usize) } else { None };
-                frame.push_str(&title_line(&left, &right, cols));
-                frame.push_str("\n\n");
-            }
 
             if perm_flag && base.is_none() {
                 base = Some(stdout_str.clone());
@@ -270,26 +277,12 @@ fn main() -> Result<()> {
                 frame.push_str(&stdout_str);
             }
 
-            // Redraw in place rather than blanking the whole screen first, which
-            // causes a visible flash. Everything is queued and flushed at once.
-            if is_tty {
-                let mut out = stdout();
-                match crossterm::terminal::size() {
-                    Ok((cols, rows)) if cols > 0 && rows > 0 => {
-                        draw_frame(&mut out, &frame, cols, rows)?;
-                    }
-                    _ => {
-                        // Size unknown: best effort, as before.
-                        queue!(out, MoveTo(0, 0))?;
-                        write!(out, "{}", frame)?;
-                        queue!(out, Clear(ClearType::FromCursorDown))?;
-                    }
-                }
-                out.flush()?;
-            } else {
-                write!(stdout(), "{}", frame)?;
-                stdout().flush()?;
-            }
+            show_frame(&compose_frame(title.as_ref(), &frame, no_wrap, is_tty), is_tty)?;
+            last_title = title;
+            last_body = frame;
+            // The size when this run started: a resize since then, even during
+            // the run, makes it out of date.
+            drawn_size = run_size;
 
             if let Some(cycles) = equexit {
                 if prev.as_deref() == Some(stdout_str.as_str()) {
@@ -325,11 +318,23 @@ fn main() -> Result<()> {
             } else {
                 interval
             };
-            match wait_interval(sleep_dur, &ctrlc_rx, keys)? {
-                Wake::Timeout => {}
-                // Space: run again now; with -p, the schedule restarts from here.
-                Wake::RunNow => next = Instant::now(),
-                Wake::Quit => break,
+            let deadline = Instant::now() + sleep_dur;
+            loop {
+                match wait_until(deadline, &ctrlc_rx, keys, drawn_size)? {
+                    Wake::Timeout => {}
+                    // Space, or a resize (like watch, unless -r): run again now.
+                    // With -p, the schedule restarts from here.
+                    Wake::RunNow => next = Instant::now(),
+                    Wake::Resized if !no_rerun => next = Instant::now(),
+                    // -r: just lay the last output out again at the new size.
+                    Wake::Resized => {
+                        show_frame(&compose_frame(last_title.as_ref(), &last_body, no_wrap, is_tty), is_tty)?;
+                        drawn_size = crossterm::terminal::size().ok();
+                        continue;
+                    }
+                    Wake::Quit => break 'watch,
+                }
+                break;
             }
         }
         Ok(())
@@ -419,6 +424,8 @@ enum Wake {
     RunNow,
     /// q or Ctrl+C: stop watching.
     Quit,
+    /// The terminal was resized.
+    Resized,
 }
 
 /// The action for a key pressed between runs, like watch: Space runs the
@@ -435,22 +442,40 @@ fn key_action(k: &KeyEvent) -> Option<Wake> {
     }
 }
 
-/// Waits `dur` before the next run, ending early on Ctrl+C or, when `keys` is
-/// set, on Space or q. Raw mode is only on during this wait, so Ctrl+C still
-/// interrupts a running command the usual way.
-fn wait_interval(dur: Duration, ctrlc_rx: &mpsc::Receiver<()>, keys: bool) -> std::io::Result<Wake> {
+/// Waits until `deadline` before the next run, ending early on Ctrl+C or, when
+/// `keys` is set, on Space, q or a terminal resize. Raw mode is only on during
+/// this wait, so Ctrl+C still interrupts a running command the usual way.
+///
+/// A resize is detected by comparing the terminal size with `drawn`, the size
+/// the screen is laid out for, rather than from resize events: that also
+/// catches resizes while the command ran (the Windows console only reports
+/// them in raw mode), and ignores the event Windows sends at startup.
+fn wait_until(deadline: Instant, ctrlc_rx: &mpsc::Receiver<()>, keys: bool, drawn: Option<(u16, u16)>) -> std::io::Result<Wake> {
     if !keys {
+        let dur = deadline.saturating_duration_since(Instant::now());
         return Ok(match ctrlc_rx.recv_timeout(dur) {
             Err(mpsc::RecvTimeoutError::Timeout) => Wake::Timeout,
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => Wake::Quit,
         });
     }
-    let deadline = Instant::now() + dur;
+    // Dragging a window edge changes the size many times: report a new size
+    // only once it has held for a moment.
+    const RESIZE_SETTLE: Duration = Duration::from_millis(100);
+    let mut pending: Option<((u16, u16), Instant)> = None;
     crossterm::terminal::enable_raw_mode()?;
     let result: std::io::Result<Wake> = (|| loop {
         match ctrlc_rx.try_recv() {
             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return Ok(Wake::Quit),
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if let (Some(drawn), Ok(size)) = (drawn, crossterm::terminal::size()) {
+            match pending {
+                _ if size == drawn => pending = None,
+                Some((s, since)) if s == size => {
+                    if since.elapsed() >= RESIZE_SETTLE { return Ok(Wake::Resized); }
+                }
+                _ => pending = Some((size, Instant::now())),
+            }
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() { return Ok(Wake::Timeout); }
@@ -608,6 +633,52 @@ fn highlight_changes(old: &str, new: &str, mut sticky: Option<&mut Vec<Vec<bool>
         out.push_str(ending);
     }
     out
+}
+
+/// The full screen: the header (if any), a blank line, then `body`. On a
+/// terminal, the header is fitted to the current width and, with -w, long
+/// lines of `body` are cut at it.
+fn compose_frame(title: Option<&(String, String)>, body: &str, no_wrap: bool, is_tty: bool) -> String {
+    let cols = if is_tty { crossterm::terminal::size().ok().map(|(c, _)| c as usize) } else { None };
+    let mut frame = String::new();
+    if let Some((left, right)) = title {
+        frame.push_str(&title_line(left, right, cols));
+        frame.push_str("\n\n");
+    }
+    match cols {
+        Some(cols) if no_wrap => {
+            for line in body.split_inclusive('\n') {
+                let (text, ending) = match line.strip_suffix('\n') {
+                    Some(t) => (t.strip_suffix('\r').unwrap_or(t), "\n"),
+                    None => (line, ""),
+                };
+                frame.push_str(&truncate_visible(text, cols));
+                frame.push_str(ending);
+            }
+        }
+        _ => frame.push_str(body),
+    }
+    frame
+}
+
+/// Shows `frame`: on a terminal, redrawn in place rather than blanking the
+/// whole screen first, which causes a visible flash; otherwise printed.
+fn show_frame(frame: &str, is_tty: bool) -> std::io::Result<()> {
+    let mut out = stdout();
+    if is_tty {
+        match crossterm::terminal::size() {
+            Ok((cols, rows)) if cols > 0 && rows > 0 => draw_frame(&mut out, frame, cols, rows)?,
+            _ => {
+                // Size unknown: best effort.
+                queue!(out, MoveTo(0, 0))?;
+                write!(out, "{}", frame)?;
+                queue!(out, Clear(ClearType::FromCursorDown))?;
+            }
+        }
+    } else {
+        write!(out, "{}", frame)?;
+    }
+    out.flush()
 }
 
 /// The header, like watch's: `left` ("Every 2.0s: cmd") on the left and

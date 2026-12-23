@@ -7,6 +7,9 @@ All notable changes to rwatch are listed here.
 ### Added
 - **Space and `q` keys, like `watch`.** While waiting for the next run, press
   Space to run the command again right away, or `q` to quit.
+- **Re-run on resize, and `-r/--no-rerun`, like `watch`.** Resizing the
+  terminal runs the command again so its output fits. With `-r`, the last
+  output is redrawn at the new size instead.
 
 ### Changed
 - **Exit status matches `watch`.** rwatch exits `0` however it stops, even if

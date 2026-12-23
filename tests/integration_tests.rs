@@ -1895,3 +1895,17 @@ fn test_errexit_keeps_running_on_success() {
         "-e with a succeeding command should keep running"
     );
 }
+
+// ── resize (-r) ──────────────────────────────────────────────────────────────
+
+/// -r/--no-rerun is accepted; without a terminal there's nothing to resize, so
+/// rwatch runs as usual.
+#[test]
+fn test_no_rerun_flag_accepted() {
+    let mut args: Vec<String> = vec!["-r".into(), "-q".into(), "1".into(), "-n".into(), "0.1".into(), "-t".into(), "--".into()];
+    args.extend(echo_cmd("no_rerun_ok"));
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (ok, out, err) = run_rwatch(&args_ref);
+    assert!(ok, "stderr: {}", err);
+    assert!(out.contains("no_rerun_ok"), "got: {}", out);
+}
