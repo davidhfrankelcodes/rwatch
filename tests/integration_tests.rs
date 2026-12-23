@@ -859,8 +859,9 @@ fn test_empty_stdout_no_crash() {
 /// The subprocess must inherit rwatch's working directory, not some arbitrary default.
 #[test]
 fn test_working_directory_inherited() {
-    let expected = env::current_dir().unwrap();
-    let expected_str = expected.to_string_lossy().to_lowercase();
+    // Compare resolved paths: the same directory can be spelled differently,
+    // e.g. /var/... vs /private/var/... on macOS, where /var is a symlink.
+    let expected = fs::canonicalize(env::current_dir().unwrap()).unwrap();
 
     // `cd` (Windows cmd) and `pwd` (sh) both print the current directory.
     #[cfg(windows)]
@@ -872,9 +873,9 @@ fn test_working_directory_inherited() {
     let clean = strip_terminal_codes(&out);
     assert!(ok, "dir command failed; stderr: {}", err);
     assert!(
-        clean.to_lowercase().contains(&expected_str),
+        clean.lines().any(|l| fs::canonicalize(l.trim()).is_ok_and(|p| p == expected)),
         "expected working dir {:?} in output; got:\n{}",
-        expected_str, clean
+        expected, clean
     );
 }
 
