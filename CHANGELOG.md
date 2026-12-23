@@ -2,7 +2,34 @@
 
 All notable changes to rwatch are listed here.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-22
+
+rwatch now does everything procps `watch` does: `-f/--follow`, the Space,
+`q` and `s` keys, re-running on resize (`-r`), screenshots (`-s`) and
+`-C`. `-d`, the header and the exit status also work like `watch` now.
+Some of these change existing behavior, so check **Changed** before
+upgrading.
+
+### Changed
+- **Exit status matches `watch`.** rwatch exits `0` however it stops, even if
+  the last run failed. Only `-e/--errexit` exits with the command's status.
+  Usage errors exit `1` (was `2`). Scripts that relied on rwatch passing on the
+  command's status should add `-e`.
+- **`-d/--differences` now highlights changes like `watch`.** Characters that
+  differ from the previous run are shown in reverse video, and nothing is
+  highlighted on the first run. With `-d=permanent`, every position that has
+  changed since the first run stays highlighted. The previous `+`/`-` line
+  markers are still available with `--diff-style=lines`.
+- **The header matches `watch`.** It now shows the hostname and date, as
+  `hostname: Tue Dec 22 14:03:00 2026`, against the right edge of the screen.
+  A long command is cut to make room for it, ending in `…`. The date was
+  `2026-12-22 14:03:00`. A second line, as in current `watch`, shows how long
+  the last run took and its exit status, e.g. `in 0.012s (0)`.
+- **Intervals are parsed like `watch`.** `-n` and `WATCH_INTERVAL` accept
+  `,` as well as `.` as the decimal point, and are capped at 31 days. An
+  invalid `WATCH_INTERVAL` is now an error; it used to be ignored.
+- **`-x` with a program that can't be started keeps watching**, showing the
+  reason as the output with status 127, like `watch`. It used to stop rwatch.
 
 ### Added
 - **`-f/--follow`, like `watch`.** Each run's output scrolls in below the
@@ -21,27 +48,7 @@ All notable changes to rwatch are listed here.
 - **Re-run on resize, and `-r/--no-rerun`, like `watch`.** Resizing the
   terminal runs the command again so its output fits. With `-r`, the last
   output is redrawn at the new size instead.
-
-### Changed
-- **Exit status matches `watch`.** rwatch exits `0` however it stops, even if
-  the last run failed. Only `-e/--errexit` exits with the command's status.
-  Usage errors exit `1` (was `2`). Scripts that relied on rwatch passing on the
-  command's status should add `-e`.
-- **Intervals are parsed like `watch`.** `-n` and `WATCH_INTERVAL` accept
-  `,` as well as `.` as the decimal point, and are capped at 31 days. An
-  invalid `WATCH_INTERVAL` is now an error; it used to be ignored.
-- **`-x` with a program that can't be started keeps watching**, showing the
-  reason as the output with status 127, like `watch`. It used to stop rwatch.
-- **`-d/--differences` now highlights changes like `watch`.** Characters that
-  differ from the previous run are shown in reverse video, and nothing is
-  highlighted on the first run. With `-d=permanent`, every position that has
-  changed since the first run stays highlighted. The previous `+`/`-` line
-  markers are still available with `--diff-style=lines`.
-- **The header matches `watch`.** It now shows the hostname and date, as
-  `hostname: Tue Dec 22 14:03:00 2026`, against the right edge of the screen.
-  A long command is cut to make room for it, ending in `…`. The date was
-  `2026-12-22 14:03:00`. A second line, as in current `watch`, shows how long
-  the last run took and its exit status, e.g. `in 0.012s (0)`.
+- **`-v` prints the version**, like `watch` (`-V` still works).
 
 ## [0.2.0] - 2026-12-16
 
