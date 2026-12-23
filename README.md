@@ -10,7 +10,8 @@ A modern, cross-platform Rust alternative to `watch`, with color, diff, and more
 - Beeps on command failure (`-b`/`--beep`)
 - Exits on error, output change, or unchanged output for N cycles
 - Customizable interval (via `-n`, `--interval`, or `WATCH_INTERVAL` env)
-- No-title, no-wrap, and direct exec modes
+- No-title, no-wrap, follow (`-f`, like `tail -f`), and direct exec modes
+- Re-runs the command when the terminal is resized (`-r` to turn off)
 - Press Space to run the command right away, `q` to quit, or `s` to save a screenshot
 
 ## Usage
@@ -37,6 +38,7 @@ rwatch [OPTIONS] -- command [args...]
 - `-w, --no-wrap`: Disable line wrapping (long lines are cut at the screen width)
 - `-x, --exec`: Run the command directly instead of through a shell (each argument is passed as-is)
 - `--powershell`: On Windows, run the command with PowerShell instead of `cmd.exe`
+- `-v, --version`: Print the version (`-V` also works)
 
 ### Keys
 
@@ -75,6 +77,15 @@ Like `watch`, rwatch exits with `0` however it stops (`q`, Ctrl+C, `-g`, `-q`), 
   ```sh
   WATCH_INTERVAL=10 rwatch -- git status
   ```
+
+## Compared to `watch`
+
+rwatch supports all of procps `watch`'s options, keys and environment variables, and behaves the same way: the reverse-video `-d`, the header, the exit status, `-f`, screenshots and so on. On top of that, it:
+
+- runs natively on Windows, with `cmd.exe` or PowerShell (`--powershell`)
+- works when its output is piped or redirected, printing each update in turn
+- can mark changed lines with `+`/`-` instead of highlighting (`--diff-style=lines`)
+- with `-r`, redraws the last output at the new size when the terminal is resized, instead of leaving the screen blank until the next run
 
 ## Installation
 

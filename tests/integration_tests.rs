@@ -1044,6 +1044,13 @@ fn test_help_flag() {
 
 #[test]
 fn test_version_flag() {
+    // -v is watch's short form; clap's -V still works too.
+    for flag in ["-v", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rwatch")).arg(flag).output().unwrap();
+        assert!(out.status.success(), "rwatch {} should exit 0", flag);
+        assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")),
+            "rwatch {} should print the version", flag);
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_rwatch"))
         .arg("--version")
         .output()
