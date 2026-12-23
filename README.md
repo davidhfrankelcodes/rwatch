@@ -28,6 +28,7 @@ rwatch [OPTIONS] -- command [args...]
 - `-C, --no-color`: Don't show ANSI color sequences (the default); overrides an earlier `-c`
 - `-b, --beep`: Beep if command exits non-zero
 - `-e, --errexit`: Freeze on error and exit after key press, with the command's exit status
+- `-f, --follow`: Scroll each run's output below the last one, like `tail -f`, instead of redrawing the screen (can't be combined with `-d`, `-g` or `-q`)
 - `-g, --chgexit`: Exit when output changes from the previous run
 - `-q, --equexit <cycles>`: Exit when output does not change for N cycles (N ≥ 1)
 - `-t, --no-title`: Hide header

@@ -5,6 +5,10 @@ All notable changes to rwatch are listed here.
 ## [Unreleased]
 
 ### Added
+- **`-f/--follow`, like `watch`.** Each run's output scrolls in below the
+  last, like `tail -f`, under a header that keeps updating. It can't be
+  combined with `-d`, `-g` or `-q`. When piped, the header is printed once,
+  then each run's output.
 - **Space and `q` keys, like `watch`.** While waiting for the next run, press
   Space to run the command again right away, or `q` to quit.
 - **Screenshots with the `s` key and `-s/--shotsdir`, like `watch`.** The

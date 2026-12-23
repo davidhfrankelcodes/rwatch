@@ -87,6 +87,11 @@ fn main() -> Result<()> {
             .short('w').long("no-wrap")
             .action(ArgAction::SetTrue)
             .help("Turn off line wrapping; long lines are cut at the screen width"))
+        .arg(Arg::new("follow")
+            .short('f').long("follow")
+            .action(ArgAction::SetTrue)
+            .conflicts_with_all(["differences", "diff_style", "chgexit", "equexit"])
+            .help("Scroll each run's output below the last, like tail -f, instead of redrawing the screen (can't be used with -d, -g or -q)"))
         .arg(Arg::new("no_rerun")
             .short('r').long("no-rerun")
             .action(ArgAction::SetTrue)
@@ -141,6 +146,7 @@ fn main() -> Result<()> {
     let exec_flag = matches.get_flag("exec");
     let no_wrap = matches.get_flag("no_wrap");
     let no_rerun = matches.get_flag("no_rerun");
+    let follow = matches.get_flag("follow");
     let shotsdir = matches.get_one::<String>("shotsdir").map(std::path::PathBuf::from);
     // Only used on Windows; the flag is still parsed on all platforms for consistent help text.
     #[cfg_attr(not(windows), allow(unused_variables))]
@@ -182,6 +188,8 @@ fn main() -> Result<()> {
     let mut last_title: Option<Header> = None;
     let mut last_body = String::new();
     let mut drawn_size: Option<(u16, u16)> = None;
+    // -f: the output of every run so far, newest last (only the end is kept).
+    let mut follow_buf = String::new();
 
     // IIFE so that `?` errors still reach the cleanup below.
     let loop_result: Result<()> = (|| {
@@ -259,7 +267,7 @@ fn main() -> Result<()> {
             // By default long lines are left alone and the terminal wraps them.
             // With --no-wrap, cut them at the screen width (like watch -w). Only
             // meaningful on a TTY: piped output has no screen width to fit.
-            if no_wrap && is_tty {
+            if no_wrap && is_tty && !follow {
                 if let Ok((cols, _)) = crossterm::terminal::size() {
                     stdout_str = stdout_str.lines()
                         .map(|l| truncate_visible(l, cols as usize))
@@ -297,11 +305,23 @@ fn main() -> Result<()> {
                         difference::Difference::Rem(ref x) => for line in x.lines() { frame.push_str(&format!("-{}\n", line)); },
                     }
                 }
+            } else if follow {
+                // Each run continues where the last one's output ended, like watch -f.
+                follow_buf.push_str(&stdout_str);
+                trim_to_last_lines(&mut follow_buf, FOLLOW_KEEP_LINES);
+                frame.push_str(&follow_buf);
             } else {
                 frame.push_str(&stdout_str);
             }
 
-            show_frame(&compose_frame(title.as_ref(), &frame, no_wrap, is_tty), is_tty)?;
+            if follow && !is_tty {
+                // Piped: the header once, then just each run's output.
+                let mut out = if prev.is_none() { compose_frame(title.as_ref(), "", no_wrap, is_tty, follow) } else { String::new() };
+                out.push_str(&stdout_str);
+                show_frame(&out, is_tty)?;
+            } else {
+                show_frame(&compose_frame(title.as_ref(), &frame, no_wrap, is_tty, follow), is_tty)?;
+            }
             last_title = title;
             last_body = frame;
             // The size when this run started: a resize since then, even during
@@ -353,7 +373,7 @@ fn main() -> Result<()> {
                     Wake::Resized if !no_rerun => next = Instant::now(),
                     // -r: just lay the last output out again at the new size.
                     Wake::Resized => {
-                        show_frame(&compose_frame(last_title.as_ref(), &last_body, no_wrap, is_tty), is_tty)?;
+                        show_frame(&compose_frame(last_title.as_ref(), &last_body, no_wrap, is_tty, follow), is_tty)?;
                         drawn_size = crossterm::terminal::size().ok();
                         continue;
                     }
@@ -362,7 +382,8 @@ fn main() -> Result<()> {
                         shot_taken = true;
                         if let Ok((cols, rows)) = crossterm::terminal::size() {
                             let header_rows = if last_title.is_some() { 2 } else { 0 };
-                            let body = compose_frame(None, &last_body, no_wrap, is_tty);
+                            let body = screen_body(&last_body, header_rows, no_wrap, follow,
+                                Some((cols as usize, rows as usize)));
                             let text = screenshot_text(&body, cols as usize, (rows as usize).saturating_sub(header_rows));
                             let dir = shotsdir.as_deref().unwrap_or(Path::new(""));
                             save_screenshot(dir, &text, Local::now())
@@ -703,11 +724,16 @@ struct Header {
     result: String,
 }
 
-/// The full screen: the two header lines (if any), then `body`. On a
-/// terminal, the header is fitted to the current width and, with -w, long
-/// lines of `body` are cut at it.
-fn compose_frame(title: Option<&Header>, body: &str, no_wrap: bool, is_tty: bool) -> String {
-    let cols = if is_tty { crossterm::terminal::size().ok().map(|(c, _)| c as usize) } else { None };
+/// The full screen: the two header lines (if any), then `body` as it fits
+/// below them (see `screen_body`). On a terminal, the header is fitted to the
+/// current width.
+fn compose_frame(title: Option<&Header>, body: &str, no_wrap: bool, is_tty: bool, follow: bool) -> String {
+    let size = if is_tty {
+        crossterm::terminal::size().ok().map(|(c, r)| (c as usize, r as usize))
+    } else {
+        None
+    };
+    let cols = size.map(|(c, _)| c);
     let mut frame = String::new();
     if let Some(h) = title {
         frame.push_str(&title_line(&h.every, &h.command, &h.host_time, cols));
@@ -715,20 +741,87 @@ fn compose_frame(title: Option<&Header>, body: &str, no_wrap: bool, is_tty: bool
         frame.push_str(&right_align(&h.result, cols));
         frame.push('\n');
     }
-    match cols {
-        Some(cols) if no_wrap => {
-            for line in body.split_inclusive('\n') {
-                let (text, ending) = match line.strip_suffix('\n') {
-                    Some(t) => (t.strip_suffix('\r').unwrap_or(t), "\n"),
-                    None => (line, ""),
-                };
-                frame.push_str(&truncate_visible(text, cols));
-                frame.push_str(ending);
-            }
-        }
-        _ => frame.push_str(body),
-    }
+    let header_rows = if title.is_some() { 2 } else { 0 };
+    frame.push_str(&screen_body(body, header_rows, no_wrap, follow, size));
     frame
+}
+
+/// How many lines of output -f keeps; more than any screen shows.
+const FOLLOW_KEEP_LINES: usize = 2000;
+
+/// Drops lines from the start of `buf` so at most `keep` lines are left.
+fn trim_to_last_lines(buf: &mut String, keep: usize) {
+    let lines = buf.matches('\n').count();
+    if lines > keep {
+        if let Some((i, _)) = buf.match_indices('\n').nth(lines - keep - 1) {
+            buf.drain(..=i);
+        }
+    }
+}
+
+/// `body` as it fits on a `size` = (cols, rows) screen below `header_rows`
+/// header rows. With -w, long lines are cut at the edge. With -f, only the
+/// last screenful is kept, so the newest output is at the bottom, like a
+/// scrolling terminal. With no size (output piped), `body` is unchanged.
+fn screen_body(body: &str, header_rows: usize, no_wrap: bool, follow: bool, size: Option<(usize, usize)>) -> String {
+    let Some((cols, rows)) = size else { return body.to_string() };
+    if follow {
+        let all = screen_rows(body, cols, no_wrap);
+        let keep = rows.saturating_sub(header_rows);
+        return all[all.len().saturating_sub(keep)..].join("\n");
+    }
+    if !no_wrap {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len());
+    for line in body.split_inclusive('\n') {
+        let (text, ending) = match line.strip_suffix('\n') {
+            Some(t) => (t.strip_suffix('\r').unwrap_or(t), "\n"),
+            None => (line, ""),
+        };
+        out.push_str(&truncate_visible(text, cols));
+        out.push_str(ending);
+    }
+    out
+}
+
+/// The screen rows `text` takes on a `cols`-wide screen: each line split where
+/// the terminal would wrap it (or, with `no_wrap`, cut at the edge). Text after
+/// the last newline is a row of its own, like the line a cursor waits on.
+/// Colors set earlier in a line carry over to its continuation rows.
+fn screen_rows(text: &str, cols: usize, no_wrap: bool) -> Vec<String> {
+    let cols = cols.max(1);
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if no_wrap {
+            rows.push(truncate_visible(line, cols));
+            continue;
+        }
+        let mut row = String::new();
+        let mut col = 0usize;
+        // Escape sequences in effect, to repeat at the start of each new row.
+        let mut active = String::new();
+        for (p, is_escape) in pieces(line) {
+            if is_escape {
+                row.push_str(p);
+                if p == "\x1b[0m" || p == "\x1b[m" { active.clear(); } else { active.push_str(p); }
+                continue;
+            }
+            let c = p.chars().next().unwrap();
+            let mut w = char_width(c, col);
+            if col + w > cols && col > 0 {
+                rows.push(std::mem::take(&mut row));
+                row.push_str(&active);
+                col = 0;
+                w = char_width(c, 0);
+            }
+            row.push_str(p);
+            col += w;
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 /// Shows `frame`: on a terminal, redrawn in place rather than blanking the
@@ -906,7 +999,7 @@ fn draw_frame<W: Write>(out: &mut W, frame: &str, cols: u16, rows: u16) -> std::
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_to_screen, parse_interval, right_align, run_result, highlight_changes, key_action, save_screenshot, screenshot_text, title_line, truncate_visible, visible_width, Wake};
+    use super::{fit_to_screen, parse_interval, right_align, run_result, screen_body, screen_rows, trim_to_last_lines, highlight_changes, key_action, save_screenshot, screenshot_text, title_line, truncate_visible, visible_width, Wake};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use std::time::Duration;
 
@@ -918,6 +1011,34 @@ mod tests {
         assert_eq!(key_action(&press(KeyCode::Char('q'), KeyModifiers::NONE)), Some(Wake::Quit));
         assert_eq!(key_action(&press(KeyCode::Char('Q'), KeyModifiers::SHIFT)), Some(Wake::Quit));
         assert_eq!(key_action(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Wake::Quit));
+    }
+
+    #[test]
+    fn follow_keeps_the_last_screenful() {
+        // 2 header rows on a 10x5 screen: room for 3 rows, the last being
+        // where the next output continues.
+        let body = "one\ntwo\nthree\nfour\n";
+        assert_eq!(screen_body(body, 2, false, true, Some((10, 5))), "three\nfour\n");
+        // Fewer lines than rows: all of them, from the top.
+        assert_eq!(screen_body("one\n", 2, false, true, Some((10, 5))), "one\n");
+    }
+
+    #[test]
+    fn follow_wraps_long_lines_into_rows() {
+        assert_eq!(screen_rows("abcdefgh\nxy", 3, false), vec!["abc", "def", "gh", "xy"]);
+        assert_eq!(screen_rows("abcdefgh\n", 3, true), vec!["abc", ""]);
+        // A color set before the wrap continues on the next row.
+        assert_eq!(screen_rows("\x1b[31mabcd", 2, false), vec!["\x1b[31mab", "\x1b[31mcd"]);
+    }
+
+    #[test]
+    fn follow_buffer_keeps_last_lines() {
+        let mut buf = String::from("1\n2\n3\n4\npartial");
+        trim_to_last_lines(&mut buf, 2);
+        assert_eq!(buf, "3\n4\npartial");
+        let mut short = String::from("1\n2\n");
+        trim_to_last_lines(&mut short, 5);
+        assert_eq!(short, "1\n2\n");
     }
 
     #[test]

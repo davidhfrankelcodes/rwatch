@@ -1974,3 +1974,44 @@ fn test_no_rerun_flag_accepted() {
     assert!(ok, "stderr: {}", err);
     assert!(out.contains("no_rerun_ok"), "got: {}", out);
 }
+
+// ── follow (-f) ──────────────────────────────────────────────────────────────
+
+/// -f appends each run's output instead of redrawing: piped, the header comes
+/// once and then every run's output, in order.
+#[test]
+fn test_follow_appends_each_run() {
+    let f = counter_file("follow");
+    let cmd = append_and_show_cmd(&f);
+    let out = run_rwatch_for(&["-f", "-n", "0.1", "--", &cmd], Duration::from_millis(1500));
+    let runs = run_count(&f);
+    let _ = fs::remove_file(&f);
+    assert_eq!(out.matches("Every ").count(), 1, "header once; got: {}", out);
+    // Run k prints k lines of "x", so all runs together print 1+2+...+runs.
+    let xs = out.lines().filter(|l| l.trim() == "x").count();
+    assert!(runs >= 2, "should have run several times, ran {}", runs);
+    let shown_runs = (1..=runs).find(|k| k * (k + 1) / 2 == xs);
+    assert!(shown_runs.is_some_and(|k| k + 1 >= runs),
+        "every run's output should be kept: {} runs, {} lines; got: {}", runs, xs, out);
+}
+
+/// -f can't be combined with options that compare runs, like watch.
+#[test]
+fn test_follow_conflicts_with_change_options() {
+    for other in ["-d", "-g", "--diff-style=lines"] {
+        let out = run_rwatch_timeout(&["-f", other, "--", "echo", "x"], Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("-f {} should be rejected", other));
+        assert_eq!(out.status.code(), Some(1), "-f {}: should be a usage error", other);
+    }
+    let out = run_rwatch_timeout(&["-f", "-q", "1", "--", "echo", "x"], Duration::from_secs(10))
+        .expect("-f -q should be rejected");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+/// -f works with -e: it stops on the first failure, with the command's status.
+#[test]
+fn test_follow_with_errexit() {
+    let out = run_rwatch_timeout(&["-f", "-e", "-n", "0.1", "--", "exit 4"], Duration::from_secs(10))
+        .expect("-f -e should exit on failure");
+    assert_eq!(out.status.code(), Some(4));
+}
