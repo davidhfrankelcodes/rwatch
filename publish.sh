@@ -63,7 +63,7 @@ head_sha=$(git rev-parse HEAD)
 remote_tag=$(git ls-remote origin "refs/tags/$tag^{}")
 remote_tag=${remote_tag%%[[:space:]]*}
 if [[ -n "$remote_tag" && "$remote_tag" != "$head_sha" ]]; then
-    die "tag $tag already exists on GitHub for another commit ($remote_tag)"
+    die "$version was already released from commit ${remote_tag:0:7} (tag $tag); to release this commit, bump the version in Cargo.toml and add a CHANGELOG section for it"
 fi
 if git rev-parse -q --verify "refs/tags/$tag" >/dev/null \
     && [[ "$(git rev-parse "$tag^{}")" != "$head_sha" ]]; then
